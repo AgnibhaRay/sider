@@ -5,7 +5,7 @@ import { SiderLogo } from "./SiderLogo";
 
 export function SiderDbFooter() {
   return (
-    <footer className="w-full bg-[#141414] border-t border-[#414042] text-[#a7a9ac] select-none mt-16">
+    <footer className="w-full bg-[#141414] border-t border-[#414042] text-[#a7a9ac] select-none">
       {/* Top Banner Ribbon */}
       <div className="border-b border-[#2c2c2c] py-4 px-4 sm:px-8 bg-[#0e0e0e]/80">
         <div className="max-w-[1240px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-3 text-center sm:text-left">
@@ -28,7 +28,7 @@ export function SiderDbFooter() {
           {/* Col 1: SiderDB Brand & Architect */}
           <div className="space-y-4">
             <div className="flex items-center gap-3">
-              <SiderLogo size={30} />
+              <SiderLogo size={30} inverted />
               <div>
                 <span className="text-[17px] font-semibold text-white tracking-tight">
                   SiderDB
@@ -128,7 +128,10 @@ export function SiderDbFooter() {
               
               <div className="relative z-10 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4 mb-4">
                 <div className="flex items-center gap-2">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#405bff] animate-ping shrink-0" />
+                  <span className="relative flex w-2.5 h-2.5 shrink-0" aria-hidden="true">
+                    <span className="absolute inset-0 rounded-full bg-[#405bff] animate-ping opacity-60" />
+                    <span className="relative w-2.5 h-2.5 rounded-full bg-[#405bff]" />
+                  </span>
                   <span className="text-[11px] font-mono uppercase tracking-widest text-[#7084ff] font-semibold">
                     Public Alpha Live
                   </span>

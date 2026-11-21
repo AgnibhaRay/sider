@@ -857,12 +857,14 @@ export function ThreeArchitectureVisualizer() {
       camera.updateProjectionMatrix();
       renderer.setSize(nw, nh);
     };
-    window.addEventListener("resize", handleResize);
+    // Track the container itself: it stretches with the inspector panel, not just the window
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(container);
 
     return () => {
       observer.disconnect();
+      resizeObserver.disconnect();
       if (animationFrameId) cancelAnimationFrame(animationFrameId);
-      window.removeEventListener("resize", handleResize);
       dom.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
@@ -884,7 +886,7 @@ export function ThreeArchitectureVisualizer() {
           <div className="flex items-center gap-3">
             <div className="w-2.5 h-2.5 rounded-full bg-[#10b981] animate-pulse" />
             <div className="font-mono text-[12px] tracking-wider text-[#9ca3af]">
-              ENGINE STATUS: <span className="text-[#10b981] font-semibold">LSM ONLINE</span>
+              ENGINE STATUS: <span className="text-[#10b981] font-semibold whitespace-nowrap">LSM ONLINE</span>
             </div>
             <div className="hidden sm:flex items-center gap-2 border-l border-[#27273a] pl-3 font-mono text-[11px] text-[#6b7280]">
               <span>THROUGHPUT: <strong className="text-white">184,200 OPS/S</strong></span>
@@ -950,7 +952,7 @@ export function ThreeArchitectureVisualizer() {
         {/* 3D Canvas Stage & Inspector Grid */}
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
           {/* Main 3D Viewport (8 Columns) */}
-          <div className="lg:col-span-8 relative w-full h-[480px] sm:h-[580px] bg-[#0c0c12] rounded-[12px] border border-[#1f1f2e] overflow-hidden">
+          <div className="lg:col-span-8 relative w-full h-[420px] sm:h-[580px] lg:h-auto lg:min-h-[580px] bg-[#0c0c12] rounded-[12px] border border-[#1f1f2e] overflow-hidden">
             {/* Viewport Header Controls */}
             <div className="absolute top-4 left-4 z-10 flex items-center gap-2 pointer-events-none">
               <span className="px-2 py-0.5 rounded-[4px] bg-[#14141e]/90 border border-[#27273a] font-mono text-[10px] text-[#9ca3af]">
@@ -991,7 +993,7 @@ export function ThreeArchitectureVisualizer() {
             })}
 
             {/* Three.js Canvas Mount */}
-            <div ref={containerRef} className="w-full h-full cursor-grab active:cursor-grabbing" />
+            <div ref={containerRef} className="absolute inset-0 cursor-grab active:cursor-grabbing" />
           </div>
 
           {/* Deep-Dive Component Inspector Panel (4 Columns) */}

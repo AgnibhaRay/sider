@@ -2,10 +2,15 @@
 
 import React, { useState } from "react";
 import { ScrollReveal } from "./ScrollReveal";
+import { SectionHeader } from "./SectionHeader";
+import { CloudCallout, RegionChip } from "./CloudCallout";
 
 interface BenchmarkTest {
   id: string;
   name: string;
+  short: string;
+  advantage: string;
+  win: boolean;
   category: "throughput" | "latency" | "durability" | "resource";
   unit: string;
   direction: "higher" | "lower";
@@ -20,6 +25,9 @@ interface BenchmarkTest {
 const BENCHMARK_TESTS: BenchmarkTest[] = [
   {
     id: "seq-write",
+    short: "Sequential Write Ingestion",
+    advantage: "+13.6% vs Redis",
+    win: true,
     name: "Sequential Write Ingestion",
     category: "throughput",
     unit: "ops/sec",
@@ -33,6 +41,9 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
   {
     id: "random-read",
+    short: "Random Read Lookup",
+    advantage: "3.36x vs SQLite",
+    win: false,
     name: "Random Point-Lookup Throughput",
     category: "throughput",
     unit: "ops/sec",
@@ -46,6 +57,9 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
   {
     id: "p99-read",
+    short: "P99 Read Latency",
+    advantage: "Sub-millisecond",
+    win: false,
     name: "P99 Read Latency",
     category: "latency",
     unit: "ms",
@@ -59,6 +73,9 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
   {
     id: "p99-write-durable",
+    short: "P99 Durable Write (fsync)",
+    advantage: "7.1x lower latency",
+    win: true,
     name: "P99 Durable Write Latency (fsync)",
     category: "latency",
     unit: "ms",
@@ -72,6 +89,9 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
   {
     id: "crash-recovery",
+    short: "Crash Recovery Duration",
+    advantage: "15.2x faster recovery",
+    win: true,
     name: "Crash Recovery Duration",
     category: "durability",
     unit: "ms",
@@ -85,6 +105,9 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
   {
     id: "bloom-skip",
+    short: "Bloom Disk I/O Bypass",
+    advantage: "90%+ I/O eliminated",
+    win: true,
     name: "Bloom Filter Disk I/O Bypass",
     category: "durability",
     unit: "%",
@@ -98,6 +121,9 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
   {
     id: "namespace-clear",
+    short: "Namespace CLEAR (10K keys)",
+    advantage: "38x faster purge",
+    win: true,
     name: "Bulk Namespace Invalidation (CLEAR)",
     category: "durability",
     unit: "ms",
@@ -111,6 +137,9 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
   {
     id: "memory-footprint",
+    short: "Baseline RAM Overhead",
+    advantage: "59% less than Redis",
+    win: true,
     name: "Baseline Memory Footprint",
     category: "resource",
     unit: "MB",
@@ -124,182 +153,122 @@ const BENCHMARK_TESTS: BenchmarkTest[] = [
   },
 ];
 
+const ENGINES = [
+  { key: "sider", label: "Sider v2", detail: "LSM", bar: "bg-[#000000]", text: "text-[#000000] font-semibold" },
+  { key: "redis", label: "Redis 7.2", detail: "AOF", bar: "bg-[#8a8884]", text: "text-[#595855]" },
+  { key: "sqlite", label: "SQLite 3.45", detail: "WAL", bar: "bg-[#b5b2aa]", text: "text-[#595855]" },
+] as const;
+
+const FILTERS = [
+  { key: "all", label: "All tests" },
+  { key: "throughput", label: "Throughput" },
+  { key: "latency", label: "Latency" },
+  { key: "durability", label: "Durability" },
+  { key: "resource", label: "Resources" },
+] as const;
+
+type Filter = (typeof FILTERS)[number]["key"];
+
+const HEADLINE_STATS = [
+  { value: "7.1×", label: "Lower durable-write P99 than Redis AOF" },
+  { value: "91.4%", label: "Missing-key lookups skip the disk" },
+  { value: "15.2×", label: "Faster crash recovery than Redis" },
+];
+
 export function BenchmarkSection() {
-  const [activeFilter, setActiveFilter] = useState<"all" | "throughput" | "latency" | "durability" | "resource">("all");
+  const [activeFilter, setActiveFilter] = useState<Filter>("all");
 
   const filteredTests = BENCHMARK_TESTS.filter(
     (t) => activeFilter === "all" || t.category === activeFilter
   );
 
   return (
-    <section className="w-full bg-[#e7e5e4] text-[#000000] px-6 sm:px-12 py-24 sm:py-32 select-none border-t border-b border-[#dfdcd5]">
-      {/* Corner Labels: Opposite corners at 12px uppercase in Helvetica Now */}
-      <div className="w-full max-w-7xl mx-auto flex items-center justify-between text-[#595855] text-[12px] uppercase tracking-[0.1em] mb-12 sm:mb-16">
-        <span style={{ fontFamily: "var(--font-helvetica-now)" }}>FOLIO NO. 04</span>
-        <span style={{ fontFamily: "var(--font-helvetica-now)" }}>EMPIRICAL BENCHMARKS</span>
-      </div>
+    <section
+      id="benchmarks"
+      className="w-full bg-[#e7e5e4] text-[#000000] px-5 sm:px-12 py-24 sm:py-32 select-none border-t border-b border-[#dfdcd5] scroll-mt-20"
+    >
+      <SectionHeader
+        folio="04"
+        label="Empirical Benchmarks"
+        title="BENCHMARK STUDY"
+        lede="Standardized evaluation of Sider v2 (LSM-Tree) against Redis 7.2 (AOF) and SQLite 3.45 (WAL)."
+      />
 
-      {/* Centered Section Header: Davinci 94px weight 500, #000000, letter-spacing -0.85px, line-height 0.84 */}
-      <ScrollReveal className="w-full max-w-5xl mx-auto text-center mb-16 sm:mb-20">
-        <h2
-          className="text-[#000000] text-[48px] sm:text-[72px] md:text-[94px] font-medium leading-[0.84] tracking-[-0.85px]"
-          style={{ fontFamily: "var(--font-davinci)" }}
-        >
-          BENCHMARK STUDY
-        </h2>
-        <p
-          className="text-[#595855] text-[15px] mt-4 max-w-2xl mx-auto"
-          style={{ fontFamily: "var(--font-helvetica-now)" }}
-        >
-          Standardized empirical evaluation comparing Sider v2 (LSM-Tree), Redis 7.2 (AOF), and SQLite 3.45 (WAL).
-        </p>
-      </ScrollReveal>
-
-      {/* Stat Pairs Row: Helvetica Now 16px weight 500, separated by 28px gap */}
-      <ScrollReveal delayMs={100} className="w-full max-w-4xl mx-auto flex flex-wrap items-center justify-center gap-[28px] text-[#000000] text-[16px] font-medium tracking-[0.04em] uppercase mb-14 text-center">
-        <span>WRITE THROUGHPUT: 125,000 OPS</span>
-        <span className="hidden sm:inline text-[#595855]">•</span>
-        <span>DISK SKIP RATIO: 91.4%</span>
-        <span className="hidden sm:inline text-[#595855]">•</span>
-        <span>RECOVERY DURATION: 82MS</span>
-      </ScrollReveal>
-
-      {/* Benchmark Category Filter Tabs */}
-      <div className="w-full max-w-5xl mx-auto flex flex-wrap items-center justify-center gap-2 mb-10 pb-4 border-b border-[#dfdcd5]">
-        {[
-          { key: "all", label: "All Tests (8)" },
-          { key: "throughput", label: "Throughput" },
-          { key: "latency", label: "Latency (p99)" },
-          { key: "durability", label: "Durability & Recovery" },
-          { key: "resource", label: "Resource Efficiency" },
-        ].map((tab) => (
-          <button
-            key={tab.key}
-            onClick={() => setActiveFilter(tab.key as any)}
-            className={`text-[12px] uppercase tracking-[0.06em] px-3.5 py-1.5 rounded-[2px] transition-colors ${
-              activeFilter === tab.key
-                ? "bg-[#000000] text-[#ffffff]"
-                : "text-[#595855] hover:text-[#000000] bg-transparent"
-            }`}
-            style={{ fontFamily: "var(--font-helvetica-now)" }}
+      {/* Headline figures */}
+      <ScrollReveal delayMs={100} className="w-full max-w-5xl mx-auto grid grid-cols-1 sm:grid-cols-3 border-y border-black/15 mb-14">
+        {HEADLINE_STATS.map((s, i) => (
+          <div
+            key={s.label}
+            className={`py-6 sm:py-8 px-4 text-center ${i > 0 ? "border-t sm:border-t-0 sm:border-l border-black/15" : ""}`}
           >
-            {tab.label}
-          </button>
+            <div className="font-davinci text-[48px] sm:text-[56px] leading-none tracking-[-0.5px]">{s.value}</div>
+            <div className="mt-3 text-[12px] uppercase tracking-[0.08em] text-[#595855] max-w-[220px] mx-auto">{s.label}</div>
+          </div>
         ))}
+      </ScrollReveal>
+
+      {/* Filter + legend */}
+      <div className="w-full max-w-5xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">
+        <div className="flex p-1 rounded-full bg-black/[0.05] border border-black/10 overflow-x-auto no-scrollbar self-start">
+          {FILTERS.map((tab) => (
+            <button
+              key={tab.key}
+              onClick={() => setActiveFilter(tab.key)}
+              className={`whitespace-nowrap text-[12px] px-3.5 py-1.5 rounded-full transition-colors ${
+                activeFilter === tab.key ? "bg-[#000000] text-[#ffffff]" : "text-[#595855] hover:text-[#000000]"
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+        <div className="flex flex-wrap items-center gap-4 text-[11px] text-[#595855]">
+          {ENGINES.map((e) => (
+            <span key={e.key} className="inline-flex items-center gap-1.5">
+              <span className={`w-2.5 h-2.5 rounded-[2px] ${e.bar}`} />
+              {e.label} <span className="text-[#808080]">({e.detail})</span>
+            </span>
+          ))}
+        </div>
       </div>
 
-      {/* AI Benchmark Bar Chart Grid with 3D Tilt */}
-      <div className="w-full max-w-5xl mx-auto space-y-6 mb-16">
+      {/* Benchmark cards: values sit outside the bars so short bars never clip their labels */}
+      <div className="w-full max-w-5xl mx-auto grid grid-cols-1 md:grid-cols-2 gap-4 mb-16">
         {filteredTests.map((test, idx) => {
-          const vals = [
-            test.results.sider.value,
-            test.results.redis.value,
-            test.results.sqlite.value,
-          ].filter((v) => v > 0);
-          const maxVal = Math.max(...vals, 1);
-          const minVal = Math.min(...vals, 1);
-
-          const calcWidth = (val: number) => {
-            if (val <= 0) return 6;
-            if (test.direction === "higher") {
-              return Math.max(10, Math.round((val / maxVal) * 100));
-            } else {
-              const ratio = (minVal / val);
-              return Math.max(12, Math.round(ratio * 100));
-            }
-          };
+          const maxVal = Math.max(...ENGINES.map((e) => test.results[e.key].value), 1);
 
           return (
-            <ScrollReveal key={test.id} delayMs={idx * 60} enableTilt={true}>
-              <div
-                className="bg-[#c4c3b6] p-[24px] rounded-[9px] border border-[#dfdcd5] select-text shadow-none"
-              >
-                {/* Test Header */}
-                <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1 mb-2">
-                  <div className="flex items-center gap-3">
-                    <span
-                      className="text-[14px] font-semibold text-[#000000] uppercase tracking-[0.04em]"
-                      style={{ fontFamily: "var(--font-helvetica-now)" }}
-                    >
-                      {test.name}
-                    </span>
-                    <span
-                      className="text-[10px] uppercase tracking-[0.1em] px-2 py-0.5 rounded-[2px] bg-[#dfdcd5] text-[#595855] font-mono"
-                    >
-                      {test.direction === "higher" ? "Higher is better" : "Lower is better"}
-                    </span>
-                  </div>
-                  <span
-                    className="text-[11px] text-[#595855]"
-                    style={{ fontFamily: "var(--font-helvetica-now)" }}
-                  >
-                    Unit: {test.unit}
+            <ScrollReveal key={test.id} delayMs={idx * 50}>
+              <div className="h-full bg-white/55 p-5 sm:p-6 rounded-[12px] border border-[#dfdcd5] select-text flex flex-col">
+                <div className="flex items-start justify-between gap-3 mb-1.5">
+                  <h3 className="text-[14px] font-semibold uppercase tracking-[0.04em] leading-snug">{test.name}</h3>
+                  <span className="shrink-0 text-[10px] uppercase tracking-[0.08em] px-2 py-0.5 rounded-full border border-black/10 text-[#595855] font-mono whitespace-nowrap">
+                    {test.direction === "higher" ? "↑ higher" : "↓ lower"} better
                   </span>
                 </div>
+                <p className="text-[12px] text-[#595855] mb-5 leading-normal">{test.description}</p>
 
-                <p
-                  className="text-[12px] text-[#595855] mb-5 leading-normal"
-                  style={{ fontFamily: "var(--font-helvetica-now)" }}
-                >
-                  {test.description}
-                </p>
-
-                {/* Chart Bars */}
-                <div className="space-y-3 font-mono text-[12px]">
-                  {/* Sider v2 Bar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                    <div className="w-32 shrink-0 flex items-center justify-between text-[#000000] font-medium text-[11px]">
-                      <span>Sider v2 (LSM)</span>
-                      <span className="text-[10px] text-[#000000] font-bold">★</span>
-                    </div>
-                    <div className="flex-1 bg-[#dfdcd5]/60 h-7 rounded-[4px] overflow-hidden flex items-center relative">
-                      <div
-                        className="bg-[#000000] h-full flex items-center px-3 text-[#ffffff] font-semibold text-[11px] whitespace-nowrap transition-all duration-700 rounded-[2px]"
-                        style={{ width: `${calcWidth(test.results.sider.value)}%` }}
-                      >
-                        {test.results.sider.formatted}
+                <div className="space-y-3 font-mono text-[12px] mt-auto">
+                  {ENGINES.map((e) => {
+                    const r = test.results[e.key];
+                    const width = r.value > 0 ? Math.max(2, (r.value / maxVal) * 100) : 0;
+                    return (
+                      <div key={e.key} className="grid grid-cols-[84px_1fr_auto] sm:grid-cols-[96px_1fr_auto] items-center gap-3">
+                        <span className={`text-[11px] truncate ${e.text}`}>{e.label}</span>
+                        <div className="h-2 rounded-full bg-black/[0.06] overflow-hidden">
+                          <div
+                            className={`h-full rounded-full transition-all duration-700 ${e.bar}`}
+                            style={{ width: `${width}%` }}
+                          />
+                        </div>
+                        <span className={`text-[11px] text-right min-w-[88px] ${e.text}`}>{r.formatted}</span>
                       </div>
-                    </div>
-                    <div className="text-[10px] text-[#595855] sm:w-44 shrink-0">
-                      {test.results.sider.note}
-                    </div>
-                  </div>
+                    );
+                  })}
+                </div>
 
-                  {/* Redis 7.2 Bar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                    <div className="w-32 shrink-0 text-[#595855] text-[11px]">
-                      Redis 7.2 (AOF)
-                    </div>
-                    <div className="flex-1 bg-[#dfdcd5]/60 h-7 rounded-[4px] overflow-hidden flex items-center relative">
-                      <div
-                        className="bg-[#595855] h-full flex items-center px-3 text-[#ffffff] text-[11px] whitespace-nowrap transition-all duration-700 rounded-[2px]"
-                        style={{ width: `${calcWidth(test.results.redis.value)}%` }}
-                      >
-                        {test.results.redis.formatted}
-                      </div>
-                    </div>
-                    <div className="text-[10px] text-[#808080] sm:w-44 shrink-0">
-                      {test.results.redis.note}
-                    </div>
-                  </div>
-
-                  {/* SQLite 3.45 Bar */}
-                  <div className="flex flex-col sm:flex-row sm:items-center gap-2">
-                    <div className="w-32 shrink-0 text-[#595855] text-[11px]">
-                      SQLite 3.45 (WAL)
-                    </div>
-                    <div className="flex-1 bg-[#dfdcd5]/60 h-7 rounded-[4px] overflow-hidden flex items-center relative">
-                      <div
-                        className="bg-[#808080] h-full flex items-center px-3 text-[#ffffff] text-[11px] whitespace-nowrap transition-all duration-700 rounded-[2px]"
-                        style={{ width: `${calcWidth(test.results.sqlite.value)}%` }}
-                      >
-                        {test.results.sqlite.formatted}
-                      </div>
-                    </div>
-                    <div className="text-[10px] text-[#808080] sm:w-44 shrink-0">
-                      {test.results.sqlite.note}
-                    </div>
-                  </div>
+                <div className="mt-5 pt-3 border-t border-black/10 text-[11px] text-[#595855]">
+                  <span className="text-[#000000]">★</span> {test.results.sider.note}
                 </div>
               </div>
             </ScrollReveal>
@@ -308,110 +277,61 @@ export function BenchmarkSection() {
       </div>
 
       {/* Comprehensive Empirical Results Matrix */}
-      <ScrollReveal delayMs={200} className="w-full max-w-5xl mx-auto bg-[#c4c3b6] p-[24px] rounded-[9px] border border-[#dfdcd5]">
-        <div className="border-b border-[#dfdcd5] pb-3 mb-4 flex items-center justify-between">
-          <div className="text-[12px] uppercase font-semibold tracking-[0.08em] text-[#000000]">
-            Empirical Results Matrix
-          </div>
+      <ScrollReveal delayMs={150} className="w-full max-w-5xl mx-auto bg-white/55 rounded-[12px] border border-[#dfdcd5] overflow-hidden">
+        <div className="px-5 sm:px-6 py-4 border-b border-[#dfdcd5] flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+          <div className="text-[12px] uppercase font-semibold tracking-[0.08em]">Empirical Results Matrix</div>
           <div className="text-[10px] uppercase font-mono text-[#595855]">
-            Hardware: Apple Silicon M-series &bull; NVMe SSD &bull; 16GB
+            Apple Silicon M-series &bull; NVMe SSD &bull; 16GB
           </div>
         </div>
 
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[13px]" style={{ fontFamily: "var(--font-helvetica-now)" }}>
+          <table className="w-full min-w-[680px] text-left text-[13px]">
             <thead>
-              <tr className="border-b border-[#000000]/20 text-[11px] uppercase tracking-[0.12em] text-[#595855]">
-                <th className="py-3 px-3 font-medium">Test Dimension</th>
-                <th className="py-3 px-3 font-semibold text-[#000000]">Sider v2 (LSM)</th>
-                <th className="py-3 px-3 font-medium">Redis 7.2 (AOF)</th>
-                <th className="py-3 px-3 font-medium">SQLite 3.45 (WAL)</th>
-                <th className="py-3 px-3 font-medium">Advantage</th>
+              <tr className="text-[11px] uppercase tracking-[0.1em] text-[#595855] border-b border-[#dfdcd5]">
+                <th className="py-3 px-5 sm:px-6 font-medium">Test dimension</th>
+                <th className="py-3 px-3 font-semibold text-[#000000]">Sider v2</th>
+                <th className="py-3 px-3 font-medium">Redis 7.2</th>
+                <th className="py-3 px-3 font-medium">SQLite 3.45</th>
+                <th className="py-3 px-5 sm:px-6 font-medium">Advantage</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#dfdcd5]">
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">Sequential Write Ingestion</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">125,000 ops/s</td>
-                <td className="py-3 px-3 text-[#595855]">110,000 ops/s</td>
-                <td className="py-3 px-3 text-[#595855]">24,000 ops/s</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#000000]">+13.6% vs Redis</td>
-              </tr>
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">Random Read Lookup</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">138,000 ops/s</td>
-                <td className="py-3 px-3 text-[#595855]">142,000 ops/s</td>
-                <td className="py-3 px-3 text-[#595855]">41,000 ops/s</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#595855]">3.36x vs SQLite</td>
-              </tr>
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">P99 Read Latency</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">0.42 ms</td>
-                <td className="py-3 px-3 text-[#595855]">0.38 ms</td>
-                <td className="py-3 px-3 text-[#595855]">3.90 ms</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#595855]">Sub-millisecond</td>
-              </tr>
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">P99 Durable Write (fsync)</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">0.58 ms</td>
-                <td className="py-3 px-3 text-[#595855]">4.12 ms</td>
-                <td className="py-3 px-3 text-[#595855]">8.45 ms</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#000000]">7.1x lower latency</td>
-              </tr>
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">Crash Recovery Duration</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">82 ms</td>
-                <td className="py-3 px-3 text-[#595855]">1,250 ms</td>
-                <td className="py-3 px-3 text-[#595855]">140 ms</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#000000]">15.2x faster recovery</td>
-              </tr>
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">Bloom Disk I/O Bypass</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">91.4% skip</td>
-                <td className="py-3 px-3 text-[#595855]">N/A (RAM)</td>
-                <td className="py-3 px-3 text-[#595855]">0.0% (reads disk)</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#000000]">90%+ I/O eliminated</td>
-              </tr>
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">Namespace CLEAR (10K keys)</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">1.2 ms</td>
-                <td className="py-3 px-3 text-[#595855]">46.0 ms</td>
-                <td className="py-3 px-3 text-[#595855]">118.0 ms</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#000000]">38x faster purge</td>
-              </tr>
-              <tr>
-                <td className="py-3 px-3 font-medium text-[#000000]">Baseline RAM Overhead</td>
-                <td className="py-3 px-3 font-semibold text-[#000000]">18.2 MB</td>
-                <td className="py-3 px-3 text-[#595855]">44.6 MB</td>
-                <td className="py-3 px-3 text-[#595855]">8.5 MB</td>
-                <td className="py-3 px-3 font-mono text-[11px] text-[#000000]">59% less than Redis</td>
-              </tr>
+              {BENCHMARK_TESTS.map((t) => (
+                <tr key={t.id} className="hover:bg-white/60 transition-colors">
+                  <td className="py-3 px-5 sm:px-6 font-medium">{t.short}</td>
+                  <td className="py-3 px-3 font-semibold">{t.results.sider.formatted}</td>
+                  <td className="py-3 px-3 text-[#595855]">{t.results.redis.formatted}</td>
+                  <td className="py-3 px-3 text-[#595855]">{t.results.sqlite.formatted}</td>
+                  <td className="py-3 px-5 sm:px-6">
+                    <span
+                      className={`font-mono text-[11px] px-2 py-0.5 rounded-full whitespace-nowrap ${
+                        t.win ? "bg-[#000000] text-[#ffffff]" : "bg-black/[0.06] text-[#595855]"
+                      }`}
+                    >
+                      {t.advantage}
+                    </span>
+                  </td>
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>
 
-        {/* Footnote micro-label */}
-        <div className="mt-4 pt-3 border-t border-[#dfdcd5] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-[#595855]">
+        <div className="px-5 sm:px-6 py-4 border-t border-[#dfdcd5] flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-[11px] text-[#595855]">
           <span>Each test was executed across 10 randomized runs of 100,000 keys with cache flushes between cycles.</span>
-          <span className="font-mono text-[10px] uppercase font-semibold text-[#000000]">REPRODUCIBLE &bull; ZERO EXTERNAL LIBS</span>
-        </div>
-
-        {/* Cloud Alpha Live Benchmark CTA */}
-        <div className="mt-8 p-4 sm:p-5 rounded-[16px] bg-[#000000] text-[#ffffff] flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-3">
-            <span className="w-2.5 h-2.5 rounded-full bg-[#19a05f] animate-pulse shrink-0" />
-            <span className="text-[13px] text-[#dfdcd5]">
-              Verify these metrics live: <strong className="text-white">Sider Cloud Public Alpha</strong> is clocking <strong className="text-[#00f0ff]">316,746 ops/sec</strong> on bare-metal region <code className="text-[#00f0ff] font-mono bg-white/10 px-1.5 py-0.5 rounded">ind-tbn-1</code>.
-            </span>
-          </div>
-          <a
-            href="https://sider-cloud.vercel.app"
-            className="w-full sm:w-auto px-5 py-2.5 rounded-[30px] bg-[#405bff] hover:bg-[#344bd6] text-white text-[12px] font-medium transition-all shadow-[0_0_15px_rgba(64,91,255,0.4)] text-center whitespace-nowrap"
-          >
-            Launch Cloud Cockpit &rarr;
-          </a>
+          <span className="font-mono text-[10px] uppercase font-semibold text-[#000000] whitespace-nowrap">
+            Reproducible &bull; Zero external libs
+          </span>
         </div>
       </ScrollReveal>
+
+      {/* Cloud Alpha Live Benchmark CTA */}
+      <CloudCallout cta="Launch Cloud Cockpit" className="max-w-5xl mt-10">
+        Verify these metrics live: <strong className="text-[#ffffff] font-medium">Sider Cloud Public Alpha</strong> is
+        clocking <strong className="text-[#ffffff] font-medium">316,746 ops/sec</strong> on bare-metal region{" "}
+        <RegionChip>ind-tbn-1</RegionChip>.
+      </CloudCallout>
     </section>
   );
 }

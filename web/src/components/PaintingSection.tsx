@@ -51,7 +51,7 @@ export function PaintingSection() {
   };
 
   return (
-    <section className="relative z-10 w-full min-h-screen overflow-hidden flex items-center justify-center bg-[#000000] border-t border-[#dfdcd5]">
+    <section className="relative z-10 w-full min-h-screen overflow-hidden flex items-center justify-center bg-[#000000]">
       {/* Full-Bleed Classical Painting Panel:
           Renaissance/Baroque oil painting reproduction, edge-to-edge with no border or rounded corners, no overlay.
           The image fills the entire section viewport and scrolls up to cleanly hide the hero section. */}
@@ -65,6 +65,13 @@ export function PaintingSection() {
         }}
         aria-label="Heroic Landscape with Rainbow — classical oil painting panel"
       />
+
+      {/* Museum wall plaque crediting the painting */}
+      <div className="absolute right-4 bottom-4 sm:right-8 sm:bottom-8 z-10 text-right bg-[#000000]/75 backdrop-blur-sm px-3 py-2 text-[#dfdcd5] select-none">
+        <div className="text-[9px] uppercase tracking-[0.14em] text-[#808080]">Plate I</div>
+        <div className="font-davinci italic text-[13px] leading-tight text-[#ffffff]">Heroic Landscape with Rainbow</div>
+        <div className="text-[10px] tracking-[0.04em]">Joseph Anton Koch</div>
+      </div>
 
       {/* Floating Centered Dark Notched Product Card:
           Dark card (~400px square) with notched/hexagonal corner cuts, #000000 background,
