@@ -14,7 +14,7 @@ test("blocks are never hidden or displaced for readers who ask for less motion",
 });
 
 test("#top is left to the browser, which scrolls to the start of the page", () => {
-  // An element with this id wins, and the hero that had it is sticky, so its position moves.
+  // An element with this id wins, and the header that links to it is sticky, so its position moves.
   for (const path of readdirSync(SRC, { recursive: true, encoding: "utf8" })) {
     if (path.endsWith(".tsx")) assert.doesNotMatch(read(path), /\bid="top"/, path);
   }
@@ -27,6 +27,10 @@ test("the Cloud share image repeats the headline of the page", () => {
   for (const line of headline.slice(1)) assert.ok(title.includes(line), line);
 });
 
-test("the benchmark section does not promise a time that only holds for fast disks", () => {
-  assert.doesNotMatch(read("components/BenchmarkSection.tsx"), /about a minute/);
+test("the release page shows every published result, also the ones Sider loses", () => {
+  const ids = (source: string) => [...source.matchAll(/\bid: "([^"]+)"/g)].map((m) => m[1]);
+  const table = read("components/release/BenchmarkTable.tsx");
+  const [rows, modes] = table.split("const MODES").map(ids);
+  const shown = modes.flatMap((mode) => rows.map((row) => `${row}-${mode}`));
+  assert.deepEqual(shown.sort(), ids(read("data/benchmarks.ts")).sort());
 });

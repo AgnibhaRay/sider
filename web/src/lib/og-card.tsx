@@ -12,7 +12,7 @@ interface Card {
 export const OG_SIZE = { width: 1200, height: 630 };
 
 export const DARK = { background: "#0e0e0e", ink: "#ffffff", muted: "#a7a9ac", accent: "#7084ff", line: "#414042" };
-export const PUTTY = { background: "#c4c3b6", ink: "#000000", muted: "#595855", accent: "#000000", line: "#8f8e83" };
+export const IVORY = { background: "#faf9f5", ink: "#141413", muted: "#63625c", accent: "#c05f3f", line: "#cfccc0" };
 
 export function renderCard({ site, tag, headline, body, facts, colors }: Card) {
   return new ImageResponse(

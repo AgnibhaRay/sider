@@ -1,13 +1,13 @@
-import { SiderDbLanding } from "@/components/SiderDbLanding";
+import { ReleasePage } from "@/components/release/ReleasePage";
 import { pageMetadata } from "@/lib/site";
 
 export const metadata = pageMetadata("db", {
-  title: "SiderDB: a crash-safe key-value store in Go",
+  title: "Introducing Sider 2.2",
   description:
-    "Open-source log-structured key-value store with TTLs, atomic operations and pub/sub. No dependencies, works with Redis clients, and fsyncs every write before it says OK.",
+    "A key-value store that syncs every write to disk before it says OK. One Go binary, no dependencies, and it works with Redis clients.",
   path: "/",
 });
 
 export default function Home() {
-  return <SiderDbLanding />;
+  return <ReleasePage />;
 }
