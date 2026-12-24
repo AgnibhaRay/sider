@@ -22,6 +22,7 @@ var (
 	ErrValueTooLarge = errors.New("sider: value too large")
 	ErrEmptyKey      = errors.New("sider: key is empty")
 	ErrNotInteger    = errors.New("sider: value is not an integer or out of range")
+	ErrOverflow      = errors.New("sider: increment or decrement would overflow")
 )
 
 // SyncMode selects when an acknowledged write is durable.
@@ -58,6 +59,12 @@ type Entry struct {
 	Value     []byte
 	ExpiresAt time.Time // zero means no expiry
 	Tier      string
+}
+
+// KeyValue is one write of PutAll.
+type KeyValue struct {
+	Key   string
+	Value []byte
 }
 
 // SetOptions controls Set. At most one of NX, XX and IfEqual may be used.
