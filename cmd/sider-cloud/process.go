@@ -59,6 +59,10 @@ func (s *Supervisor) supervise(inst *instance) {
 			return
 		case gone := <-inst.restart:
 			timer.Stop()
+			// Ours is gone, but one may be left from a supervisor that was killed.
+			if listening(inst.rec.httpAddr()) {
+				gone <- errOldProcess
+			}
 			close(gone)
 		case <-timer.C:
 		}

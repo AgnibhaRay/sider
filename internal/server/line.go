@@ -153,6 +153,9 @@ func (s *Server) runLine(session *lineSession, cmd, line string) lineResult {
 		if len(parts) < 2 || parts[1] == "" {
 			return lineError("Usage: CLEAR <key-prefix>")
 		}
+		if session.conn != nil {
+			session.conn.flush()
+		}
 		n, err := s.store.ClearPrefix(parts[1])
 		if err != nil {
 			return s.lineFailure(err, parts[1])

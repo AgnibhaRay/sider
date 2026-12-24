@@ -646,3 +646,29 @@ func TestSlowPipelineRepliesArriveEarly(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestSlowCommandsDoNotHoldUpEarlierReplies(t *testing.T) {
+	for _, tc := range []struct{ op, command string }{
+		{"checkpoint", encode("BACKUP", "b")},
+		{"clear", encode("CLEAR", "k")},
+		{"scan", encode("DBSIZE")},
+		{"scan", encode("KEYS", "*")},
+	} {
+		t.Run(strings.Fields(tc.command)[2], func(t *testing.T) {
+			store := newFakeStore()
+			release := make(chan struct{})
+			defer close(release)
+			store.hook(func(op string) error {
+				if op == tc.op {
+					<-release
+				}
+				return nil
+			})
+			c := dial(t, startServer(t, store, Config{Backups: openBackups(t)}).tcp)
+			c.write(encode("SET", "k", "v") + tc.command)
+			if got := c.reply(); got != "+OK" {
+				t.Fatalf("got %s", got)
+			}
+		})
+	}
+}

@@ -145,6 +145,24 @@ func TestMaxClients(t *testing.T) {
 	dial(t, ts.web).expectClosed()
 }
 
+// A client is not idle while replies are still on their way to it.
+func TestIdleTimeoutSparesAReceivingClient(t *testing.T) {
+	const size, count, idle = 1 << 20, 32, 200 * time.Millisecond
+	store := newFakeStore()
+	store.Put("big", make([]byte, size), 0)
+	c := dial(t, startServer(t, store, Config{IdleTimeout: idle}).tcp)
+	c.write(strings.Repeat(encode("GET", "big"), count))
+	time.Sleep(3 * idle)
+	want := int64(count * (len("$1048576\r\n") + size + len("\r\n")))
+	if n, err := io.CopyN(io.Discard, c.r, want); err != nil {
+		t.Fatalf("got %d of %d bytes: %v", n, want, err)
+	}
+	if got := c.do("PING"); got != "+PONG" {
+		t.Fatalf("got %q", got)
+	}
+	c.expectClosed() // now it is idle
+}
+
 func TestIdleTimeout(t *testing.T) {
 	ts := startServer(t, newFakeStore(), Config{IdleTimeout: 100 * time.Millisecond})
 	subscriber, former, idle := dial(t, ts.tcp), dial(t, ts.tcp), dial(t, ts.tcp)

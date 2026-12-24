@@ -20,8 +20,10 @@ import (
 var (
 	errNotFound = errors.New("database not found")
 	errClosing  = errors.New("supervisor is shutting down")
-	errQuota    = errors.New("database limit reached for this owner")
-	errBadName  = errors.New("name and region must be 1 to 63 letters, digits, '.', '_' or '-', starting with a letter or digit")
+	// The new token is in use from the moment that process ends.
+	errOldProcess = errors.New("the new token is saved, but a process this supervisor did not start still serves the database's port with the old one; stop that process")
+	errQuota      = errors.New("database limit reached for this owner")
+	errBadName    = errors.New("name and region must be 1 to 63 letters, digits, '.', '_' or '-', starting with a letter or digit")
 )
 
 const (
@@ -74,9 +76,9 @@ type instance struct {
 	lastError string
 
 	stopOnce  sync.Once
-	stop      chan struct{}      // closed to ask the process to end for good
-	restart   chan chan struct{} // what is sent is closed when the old process is gone
-	done      chan struct{}      // closed once it has, and will not be started again
+	stop      chan struct{}   // closed to ask the process to end for good
+	restart   chan chan error // what is sent is closed when the old process is gone, or gets an error
+	done      chan struct{}   // closed once it has, and will not be started again
 	readyOnce sync.Once
 	ready     chan struct{} // closed when first healthy
 	failed    chan error    // receives the first unexpected exit
@@ -90,7 +92,7 @@ func newInstance(rec record) *instance {
 		deleting: rec.Deleting,
 		status:   statusStarting,
 		stop:     make(chan struct{}),
-		restart:  make(chan chan struct{}),
+		restart:  make(chan chan error),
 		done:     make(chan struct{}),
 		ready:    make(chan struct{}),
 		failed:   make(chan error, 1),
@@ -395,10 +397,13 @@ func (s *Supervisor) RotateToken(id string, sc scope) (Database, error) {
 	}
 	s.mu.Unlock()
 
-	gone := make(chan struct{})
+	gone := make(chan error, 1)
 	select {
 	case inst.restart <- gone:
-		<-gone
+		if err := <-gone; err != nil {
+			s.cfg.log.Error("database has a new token, but the old one still works", "database", id, "error", err)
+			return Database{}, err
+		}
 	case <-inst.done: // being deleted or shut down
 	}
 	s.cfg.log.Info("database has a new token", "database", id)

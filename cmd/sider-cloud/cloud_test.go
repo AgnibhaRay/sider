@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -40,6 +41,12 @@ func newFixture(t *testing.T, mode string) *fixture {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
+	logs := &logBuffer{}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("supervisor log:\n%s", logs)
+		}
+	})
 	f := &fixture{t: t, timeout: 20 * time.Second, events: filepath.Join(dir, "events.log")}
 	t.Setenv(fakeEnv, "1")
 	t.Setenv(fakeModeEnv, mode)
@@ -58,9 +65,27 @@ func newFixture(t *testing.T, mode string) *fixture {
 		minBackoff:   20 * time.Millisecond,
 		maxBackoff:   100 * time.Millisecond,
 		stableAfter:  time.Minute,
-		log:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		log:          slog.New(slog.NewTextHandler(logs, nil)),
 	}
 	return f
+}
+
+// logBuffer holds the supervisor's log, to be shown if the test fails.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func (f *fixture) start() *fixture {
@@ -391,6 +416,38 @@ func TestRotateTokenOfAFailingDatabase(t *testing.T) {
 	eventually(t, "it runs", func() bool {
 		got, _ := f.sup.Get(db.ID, scope{})
 		return got.Status == statusRunning && got.Token != db.Token
+	})
+}
+
+// A child can outlive a supervisor that was killed. It still accepts the old
+// token, so rotating must not report success.
+func TestRotateTokenReportsAnOldProcess(t *testing.T) {
+	f := newFixture(t, "")
+	f.cfg.minBackoff, f.cfg.maxBackoff = time.Hour, time.Hour
+	f.start()
+	db := f.create("db", "")
+	f.call("POST", "/api/databases/"+db.ID+"/exec", "", `{"command":"CRASH"}`)
+	eventually(t, "it is down", func() bool {
+		got, _ := f.sup.Get(db.ID, scope{})
+		return got.Status == statusRestarting
+	})
+	old, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", db.HTTPPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	status, body := f.call("POST", "/api/databases/"+db.ID+"/token", "", "")
+	if status != http.StatusConflict || !strings.Contains(body, "still serves") {
+		t.Fatalf("got %d %s", status, body)
+	}
+	saved, _ := f.sup.Get(db.ID, scope{})
+	if saved.Token == db.Token {
+		t.Error("the new token was not saved")
+	}
+	old.Close()
+	eventually(t, "rotating works once that process is gone", func() bool {
+		status, _ := f.call("POST", "/api/databases/"+db.ID+"/token", "", "")
+		return status == 200
 	})
 }
 

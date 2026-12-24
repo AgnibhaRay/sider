@@ -24,7 +24,7 @@ const RESP_COMMANDS = [
   { group: "Counters", list: "INCR DECR INCRBY DECRBY" },
   { group: "Iteration", list: "SCAN KEYS DBSIZE CLEAR" },
   { group: "Pub/sub", list: "PUBLISH SUBSCRIBE UNSUBSCRIBE" },
-  { group: "Server", list: "AUTH HELLO PING ECHO SELECT CLIENT COMMAND INFO COMPACT QUIT" },
+  { group: "Server", list: "AUTH HELLO PING ECHO SELECT CLIENT COMMAND INFO COMPACT BACKUP QUIT" },
 ];
 
 const LINE_COMMANDS = [
@@ -71,6 +71,14 @@ const HTTP = [
     code: `$ curl -H "Authorization: Bearer YOUR_TOKEN" \\
     -d '{"command": "PUT greeting hello world"}' \\
     http://localhost:4001/api/exec`,
+  },
+  {
+    method: "POST",
+    path: "/api/backup",
+    note: "Copies the whole database into the directory given with --backup-dir while the server keeps running. Off without that flag, and not available for Sider Cloud databases. Also available as the BACKUP command.",
+    code: `$ curl -H "Authorization: Bearer YOUR_TOKEN" \\
+    -d '{"name": "nightly"}' \\
+    http://localhost:4001/api/backup`,
   },
   {
     method: "GET",
@@ -169,8 +177,9 @@ export function DocsSection({ asPage = false }: { asPage?: boolean }) {
               <>
                 <TabIntro as={Heading} title="Use a Redis client or a driver">
                   The server speaks RESP2, the protocol of Redis clients, so keys and values may hold any bytes,
-                  including newlines. RESP3 is not supported: clients that ask for it by default must be told to use
-                  RESP2. A command that is not listed below returns an error.
+                  including newlines. RESP3 is not supported. redis-cli, redis-py, go-redis and ioredis fall back to
+                  RESP2 by themselves; node-redis 6 needs the option RESP: 2. A command that is not listed below
+                  returns an error.
                 </TabIntro>
                 <SnippetTabs snippets={CLIENTS} />
                 <Subheading className="text-[15px] font-semibold text-white mt-8 mb-3">Commands</Subheading>

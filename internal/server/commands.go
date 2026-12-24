@@ -387,6 +387,7 @@ func (c *conn) describe(cmd *command) {
 // Reads.
 
 func (c *conn) cmdDBSize([][]byte) {
+	c.flush()
 	if n, err := c.srv.store.Count(""); c.check(err) {
 		c.buf.integer(int64(n))
 	}
@@ -473,6 +474,7 @@ func (c *conn) ttl(args [][]byte, unit time.Duration) {
 }
 
 func (c *conn) cmdKeys(args [][]byte) {
+	c.flush()
 	pattern := string(args[1])
 	prefix, after := literalPrefix(pattern), ""
 	var keys []string
@@ -818,6 +820,7 @@ func (c *conn) incrBy(key []byte, delta int64) {
 
 // cmdClear deletes every key with the prefix; an empty prefix clears everything.
 func (c *conn) cmdClear(args [][]byte) {
+	c.flush()
 	if n, err := c.srv.store.ClearPrefix(string(args[1])); c.check(err) {
 		c.buf.integer(int64(n))
 	}
@@ -834,6 +837,7 @@ func (c *conn) cmdBackup(args [][]byte) {
 	if len(args) == 2 {
 		name = string(args[1])
 	}
+	c.flush()
 	if c.check(c.srv.backup(name)) {
 		c.buf.bulkString(name)
 	}

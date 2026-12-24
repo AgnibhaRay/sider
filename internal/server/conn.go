@@ -64,18 +64,18 @@ func (s *Server) startConn(raw net.Conn) {
 		c := s.unauthed.Remove(oldest).(*conn)
 		c.waiting = nil
 		delete(s.conns, c)
+		s.stats.reject(s.log, "TCP") // before the client can notice
 		c.raw.Close()
 		full = false
-		s.stats.reject(s.log, "TCP")
 	}
 	if s.closing || full {
 		s.mu.Unlock()
-		// Closed without a message: the protocol is not known yet, and a line
-		// client would take a RESP error for a value.
-		raw.Close()
 		if full {
 			s.stats.reject(s.log, "TCP")
 		}
+		// Closed without a message: the protocol is not known yet, and a line
+		// client would take a RESP error for a value.
+		raw.Close()
 		return
 	}
 	c := &conn{srv: s, raw: raw, nc: raw, id: s.stats.connections.Add(1), authed: s.cfg.AuthToken == ""}
@@ -183,25 +183,53 @@ type connReader struct{ c *conn }
 func (r connReader) Read(p []byte) (int, error) {
 	c := r.c
 	if c.sub == nil {
-		if err := c.w.Flush(); err != nil {
+		if err := c.flush(); err != nil {
 			return 0, err
 		}
-		c.flushed = time.Now()
 	}
-	var deadline time.Time
-	if !c.authed {
-		deadline = c.authBy
-	} else if idle := c.srv.cfg.IdleTimeout; idle > 0 && (c.sub == nil || c.srv.subscriptionCount(c.sub) == 0) {
-		deadline = time.Now().Add(idle)
+	for {
+		var deadline time.Time
+		receiving := false
+		if !c.authed {
+			deadline = c.authBy
+		} else if idle := c.srv.cfg.IdleTimeout; idle > 0 && (c.sub == nil || c.srv.subscriptionCount(c.sub) == 0) {
+			deadline = time.Now().Add(idle)
+			receiving = c.receiving()
+		}
+		if c.timed || !deadline.IsZero() {
+			c.raw.SetReadDeadline(deadline)
+			c.timed = !deadline.IsZero()
+		}
+		if c.srv.ctx.Err() != nil {
+			return 0, errShuttingDown
+		}
+		n, err := c.nc.Read(p)
+		// A client that was still being sent replies has not been idle for long
+		// enough. One that does not read them is cut off by the write timeout.
+		if n == 0 && receiving && errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
+		return n, err
 	}
-	if c.timed || !deadline.IsZero() {
-		c.raw.SetReadDeadline(deadline)
-		c.timed = !deadline.IsZero()
+}
+
+// receiving reports whether replies are waiting for the client to read them.
+func (c *conn) receiving() bool {
+	queue := c.out.queue
+	if c.sub != nil {
+		queue = c.sub.out
 	}
-	if c.srv.ctx.Err() != nil {
-		return 0, errShuttingDown
+	return queue != nil && queue.pending()
+}
+
+// flush sends the replies so far. Commands that may take long do so first, for
+// earlier replies in a pipeline not to wait for them.
+func (c *conn) flush() error {
+	if c.sub != nil {
+		return nil // its queue is always being sent
 	}
-	return c.nc.Read(p)
+	c.flushed = time.Now()
+	return c.w.Flush()
 }
 
 func (s *Server) subscriptionCount(sub *subscriber) int {

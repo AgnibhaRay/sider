@@ -260,7 +260,7 @@ SIDER_AUTH_TOKEN=$(openssl rand -hex 32) docker compose up -d
 
 ### Many databases on one machine
 
-`cmd/sider-cloud` runs one server process per database, restarts them if they crash, and offers an HTTP API to create, inspect and delete them. `POST /api/databases/{id}/token` replaces a database's token: it restarts the database and answers with the new token once the old one no longer works. It does not make backups. It listens on loopback and requires an admin token (`--admin-token-file` or `SIDER_CLOUD_ADMIN_TOKEN`; otherwise it generates one). Run it with `--help` for the flags.
+`cmd/sider-cloud` runs one server process per database, restarts them if they crash, and offers an HTTP API to create, inspect and delete them. `POST /api/databases/{id}/token` replaces a database's token: it restarts the database and answers with the new token once the old one no longer works. It answers 409 if a process left by a killed supervisor still accepts the old one. It does not make backups. It listens on loopback and requires an admin token (`--admin-token-file` or `SIDER_CLOUD_ADMIN_TOKEN`; otherwise it generates one). Run it with `--help` for the flags.
 
 ## Performance
 

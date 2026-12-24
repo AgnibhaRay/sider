@@ -178,10 +178,13 @@ func (db *DB) commit(group []*request) {
 			r.err = db.rotate(false)
 		}
 		if r.err == nil {
-			if err := db.wal.probe(); err != nil {
+			if err := db.wal.probe(max(probeSize, db.refused)); err != nil {
 				r.err = db.storageError(err)
-			} else if db.writeErr.Swap(nil) != nil {
-				db.log.Info("sider: writes work again")
+			} else {
+				db.refused = 0
+				if db.writeErr.Swap(nil) != nil {
+					db.log.Info("sider: writes work again")
+				}
 			}
 		}
 		return
@@ -259,7 +262,9 @@ func (db *DB) write() error {
 	}
 	before := db.wal.size.Load()
 	err := db.wal.append(db.buf)
-	if err == nil && db.opts.Sync == SyncAlways {
+	if err != nil {
+		db.refused = max(db.refused, len(db.buf))
+	} else if db.opts.Sync == SyncAlways {
 		if err = db.wal.sync(); err != nil {
 			// The kernel may have dropped the unwritten pages while still
 			// showing them to readers. Cutting them off, if possible, keeps a

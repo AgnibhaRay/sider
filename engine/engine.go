@@ -47,6 +47,7 @@ type DB struct {
 	overlay  map[string]op // the group's effects so far, if overlaid
 	overlaid bool
 	lastSeq  uint64
+	refused  int // bytes of the largest append that failed, until a probe succeeds
 	wal      *wal
 
 	manifestMu sync.Mutex // serializes manifest changes; taken before mu

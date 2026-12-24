@@ -86,6 +86,13 @@ func (o *outbox) waitUntil(size int) bool {
 	return !o.closed
 }
 
+// pending reports whether anything is queued or being written.
+func (o *outbox) pending() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return !o.closed && o.size > 0
+}
+
 // close lets run finish what is queued and return.
 func (o *outbox) close() {
 	o.mu.Lock()

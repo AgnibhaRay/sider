@@ -263,7 +263,7 @@ func (a *api) fail(w http.ResponseWriter, op string, err error) {
 		writeError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, errBadName):
 		writeError(w, http.StatusBadRequest, err.Error())
-	case errors.Is(err, errQuota):
+	case errors.Is(err, errQuota), errors.Is(err, errOldProcess):
 		writeError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, errClosing):
 		writeError(w, http.StatusServiceUnavailable, err.Error())

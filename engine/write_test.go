@@ -620,3 +620,22 @@ func TestHealthNeedsRoomForMoreThanOneWrite(t *testing.T) {
 		t.Errorf("a probe left %d bytes", n)
 	}
 }
+
+// The log may have room for a probe, yet not for the writes that fail.
+func TestHealthNeedsRoomForTheWriteThatFailed(t *testing.T) {
+	db, ffs := faulty(t, Options{Sync: SyncNever})
+	// One write fits, whatever its size, and the one after it does not.
+	fault := ffs.Add(vfs.FaultRule{Op: vfs.OpWrite, Path: "sider.wal.*", ShortWrite: 100, Nth: 1})
+	wantErr(t, db.Put("big", make([]byte, 2*probeSize), 0), ErrStorage)
+	fault.Disable()
+	second := ffs.Add(vfs.FaultRule{Op: vfs.OpWrite, Path: "sider.wal.*", ShortWrite: 100, Nth: 2})
+	eventually(t, "a probe tried more than probeSize", func() bool { return second.Fired() == 1 })
+	wantErr(t, db.Health(), ErrStorage)
+	eventually(t, "the probe succeeded", func() bool { return db.Health() == nil })
+	mustPut(t, db, "big", "1")
+	db = reopen(t, db)
+	wantDump(t, db, map[string]string{"big": "1"})
+	if n := db.Stats().RecoveryDropped; n != 0 {
+		t.Errorf("a probe left %d bytes", n)
+	}
+}

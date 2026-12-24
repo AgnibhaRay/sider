@@ -192,10 +192,13 @@ func (w *wal) append(buf []byte) error {
 	return nil
 }
 
-// probe checks that the segment can take probeSize bytes, and removes them
-// again. A crash in between leaves a tail that recovery sets aside.
-func (w *wal) probe() error {
-	_, err := w.file.Write(make([]byte, probeSize))
+// probe checks that the segment can take size bytes, and removes them again. A
+// crash in between leaves a tail that recovery sets aside.
+func (w *wal) probe(size int) error {
+	var err error
+	for zeros := make([]byte, probeSize); size > 0 && err == nil; size -= len(zeros) {
+		_, err = w.file.Write(zeros[:min(size, len(zeros))])
+	}
 	undo := w.file.Truncate(w.size.Load())
 	w.dirty.Store(true) // as in append
 	if undo != nil {
