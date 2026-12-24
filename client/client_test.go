@@ -557,6 +557,9 @@ func TestRandomCancellationNeverMixesReplies(t *testing.T) {
 func TestPoolLimitAndWait(t *testing.T) {
 	checkLeaks(t)
 	release := make(chan struct{})
+	// Also on failure, or the fake server waits forever when it is cleaned up.
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
 	f := startFake(t, func(f *Fake) {
 		f.intercept = func(fc *fakeConn, args []string) bool {
 			if args[0] == "GET" {
@@ -581,7 +584,7 @@ func TestPoolLimitAndWait(t *testing.T) {
 	if f.count("ECHO") != 0 {
 		t.Fatal("a command ran beyond PoolSize")
 	}
-	close(release)
+	unblock()
 	wg.Wait()
 	if err := c.Ping(ctx); err != nil {
 		t.Fatal(err)
