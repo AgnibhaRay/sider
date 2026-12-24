@@ -284,6 +284,11 @@ func TestMetrics(t *testing.T) {
 	line.ask("SUBSCRIBE ch")
 	resp.do("PUBLISH", "ch", "m")
 
+	// SUBSCRIBE is confirmed just before it is counted.
+	eventually(t, "every command is counted", func() bool {
+		_, body, _ := ts.request(t, "GET", "/metrics", "")
+		return strings.Contains(body, "\nsider_command_duration_seconds_count 8\n")
+	})
 	_, body, header := ts.request(t, "GET", "/metrics", "")
 	if !strings.HasPrefix(header.Get("Content-Type"), "text/plain; version=0.0.4") {
 		t.Errorf("content type %q", header.Get("Content-Type"))

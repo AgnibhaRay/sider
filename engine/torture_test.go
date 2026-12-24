@@ -1225,7 +1225,9 @@ func TestTortureConcurrent(t *testing.T) {
 		})
 
 		time.Sleep(200*time.Millisecond + time.Duration(seed%7)*10*time.Millisecond)
-		eventually(t, "somebody has held the lock", func() bool { return rounds.Load() > 0 })
+		eventually(t, "every kind of write got through", func() bool {
+			return rounds.Load() > 0 && total[0].Load() > 0 && total[1].Load() > 0
+		})
 		// Close cuts everything off mid-flight.
 		if err := db.Close(); err != nil {
 			t.Errorf("Close: %v", err)
