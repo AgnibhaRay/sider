@@ -1721,15 +1721,25 @@ func TestTortureFailedManifestLeavesNoTables(t *testing.T) {
 			if n := len(glob(t, db.opts.Dir, "*.sst")); !rule.After && n > 1 { // one may be in progress
 				t.Errorf("%d tables although none is in use", n)
 			}
-			// What is there now has to open, whichever manifest it finds.
-			copied := mustOpen(t, Options{Dir: copyDir(t, db.opts.Dir)})
-			wantDump(t, copied, map[string]string{"k": "v"})
 			fault.Disable()
-			must(t, db.Flush(bg))
+			// The flusher retries by itself. It may have met the fault just before
+			// it went away, and Flush then reports that attempt, but only once.
+			if db.Flush(bg) != nil {
+				must(t, db.Flush(bg))
+			}
 			eventually(t, "only the table in use is left", func() bool {
 				return len(glob(t, db.opts.Dir, "*.sst")) == 1
 			})
-			wantDump(t, reopen(t, db), map[string]string{"k": "v"})
+
+			// What failed flushes leave has to open, whichever manifest it finds.
+			fault.Enable()
+			mustPut(t, db, "k", "w")
+			for range 5 {
+				wantErr(t, db.Flush(bg), ErrStorage)
+			}
+			must(t, db.Close())
+			fault.Disable()
+			wantDump(t, mustOpen(t, db.opts), map[string]string{"k": "w"})
 		})
 	}
 }
