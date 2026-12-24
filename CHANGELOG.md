@@ -1,0 +1,36 @@
+# Changelog
+
+## 2.2.0 (unreleased)
+
+The engine, the server, the drivers and the supervisor were rewritten. Data from 2.1 and earlier is converted on the first start; see "Upgrading" in the README.
+
+### Breaking changes
+
+* **Loopback by default.** The server listens on `127.0.0.1:4000` and `127.0.0.1:4001` instead of all interfaces. Pass `--port :4000` (and `--http-port :4001`) to be reachable from other machines, and set a token.
+* **HTTP requires the token.** With a token set, everything except `/health` and `/ready` needs `Authorization: Bearer <token>`. Before, `/api/stats`, `/api/keys` and the monitor streams were open to anyone.
+* **No CORS by default.** Browser origins must be listed in `--cors-origins`. Without a token, requests from other origins are refused.
+* **The file formats changed.** 2.1 cannot open converted data. The originals are kept in `<data-dir>/legacy-backup`. The log is now `<wal-file>.<number>`.
+* **Failed writes return `ERR`.** 2.1 answered `OK` even when nothing had reached the disk.
+* **Python and Java drivers.** A missing key is `None` or `null`, not the string `"(nil)"`. Errors raise exceptions instead of being returned as text, also when connecting. They default to `localhost` and need a 2.2 server.
+* **Module path.** It is now `github.com/AgnibhaRay/sider/v2` instead of `sider`, and needs Go 1.24. `go build -o sider main.go` works as before.
+* **Line protocol.** Replies are unchanged, except: an empty key is an error; `CLEAR` followed by two spaces is an error instead of deleting everything; a value containing CR or LF, which only RESP can store, is refused by `GET`; `SUBSCRIBE` is refused over HTTP.
+* **`--memtable-limit`** defaults to 0 (off). The in-memory table is flushed by size, `--memtable-bytes`.
+* **Docker.** The container runs as uid 10001 and keeps everything in `/data`. Read the top of the Dockerfile before removing a 2.1 container.
+* **sider-cloud** requires an admin token, listens on loopback, and advertises `localhost` unless `--host`, `--port` and `--tcp-bind` say otherwise.
+
+### Added
+
+* RESP2 on the same port, so Redis clients work, with conditional writes, counters, `SCAN`, atomic `MSET` and pipelining.
+* A Go client (`client/`) and an embeddable engine (`engine/`) with checkpoints.
+* Checksums on everything stored, crash-safe commits, a disk sync shared between concurrent writes, and compaction that does not block reads or writes.
+* `/ready`, Prometheus `/metrics`, TLS, connection limits, idle timeout, structured logs, and environment variables for every flag.
+* sider-cloud: owners, health checks, restart with backoff, crash-safe registry and deletion.
+* sider-bench: works against any RESP server and checks every reply.
+
+### Fixed
+
+* Data loss: 2.1 cleared its log and deleted compacted tables without syncing the files that replaced them, and without checking that they had been written at all. A power cut or a full disk at that moment lost data.
+* Damaged or cut-off records were read as if they were valid.
+* `SUBSCRIBE` over HTTP followed by a publish to that channel crashed the server.
+* One subscriber that stopped reading blocked every publisher to its channel.
+* `/api/keys` always showed a TTL of -1 for keys in tables.
