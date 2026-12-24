@@ -1,6 +1,6 @@
 # Changelog
 
-## 2.2.0 (unreleased)
+## 2.2.0 (2026-12-25)
 
 The engine, the server, the drivers and the supervisor were rewritten. Data from 2.1 and earlier is converted on the first start; see "Upgrading" in the README.
 
