@@ -127,7 +127,7 @@ type wal struct {
 
 	mu    sync.Mutex // held while syncing or replacing file
 	file  vfs.File
-	lost  error      // of the first sync that failed; guarded by mu
+	lost  error // of the first sync that failed; guarded by mu
 	dirty atomic.Bool
 	syncs atomic.Uint64
 }
