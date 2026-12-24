@@ -1,5 +1,3 @@
-"use client";
-
 import React from "react";
 
 interface SiderLogoProps {
@@ -10,7 +8,6 @@ interface SiderLogoProps {
 
 export function SiderLogo({ size = 36, className = "", inverted = false }: SiderLogoProps) {
   const color = inverted ? "#ffffff" : "#000000";
-  const subColor = inverted ? "#dfdcd5" : "#595855";
 
   return (
     <div
@@ -24,7 +21,7 @@ export function SiderLogo({ size = 36, className = "", inverted = false }: Sider
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
         className="transition-transform duration-300 ease-out group-hover:rotate-6 group-hover:scale-105"
-        aria-label="Sider Emblem"
+        aria-hidden="true"
       >
         {/* Outer Circular Compass & Precision Ticks */}
         <circle

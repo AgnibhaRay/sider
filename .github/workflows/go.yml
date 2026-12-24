@@ -1,28 +1,151 @@
-# This workflow will build a golang project
-# For more information see: https://docs.github.com/en/actions/automating-builds-and-tests/building-and-testing-go
-
-name: Go
+name: CI
 
 on:
   push:
-    branches: [ "main" ]
+    branches: ["main"]
   pull_request:
-    branches: [ "main" ]
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Test with the version the job names instead of downloading a newer one.
+  GOTOOLCHAIN: local
 
 jobs:
-
-  build:
-    runs-on: ubuntu-latest
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        go: ["1.24", stable]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
-    - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false # there are no dependencies to cache
+      - name: Single-file build used by deployments
+        run: go build -o sider main.go
+      - run: go build ./...
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
 
-    - name: Set up Go
-      uses: actions/setup-go@v4
-      with:
-        go-version: '1.24'
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true # govulncheck also reports the toolchain's own bugs
+          cache: false
+      - name: gofmt
+        run: |
+          files=$(gofmt -l .)
+          if [ -n "$files" ]; then
+            echo "Not formatted:"
+            echo "$files"
+            exit 1
+          fi
+      - name: Windows build
+        run: GOOS=windows go vet ./... && GOOS=windows go build ./...
+      - name: staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
-    - name: Build
-      run: go build -v ./...
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Fuzz every target for 20 seconds
+        run: |
+          set -euo pipefail
+          count=0
+          for pkg in $(go list ./...); do
+            targets=$(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true)
+            for target in $targets; do
+              echo "::group::$pkg $target"
+              go test -run '^$' -fuzz "^${target}\$" -fuzztime 20s "$pkg"
+              echo "::endgroup::"
+              count=$((count + 1))
+            done
+          done
+          echo "Ran $count fuzz targets"
+          test "$count" -gt 0
+      - name: Keep failing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-failures
+          path: "**/testdata/fuzz/**"
+          if-no-files-found: ignore
 
-    - name: Test
-      run: go test -v ./...
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SIDER_AUTH_TOKEN: ci-only-token
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compose file needs a token
+        run: |
+          docker compose config --quiet
+          if env -u SIDER_AUTH_TOKEN docker compose config --quiet; then
+            echo "docker-compose.yml accepts a missing token"
+            exit 1
+          fi
+      - run: docker build --build-arg VERSION=0.0.0-ci -t sider:latest .
+      - name: Version is set
+        run: docker run --rm --entrypoint sider sider:latest --version | grep -F 0.0.0-ci
+      - name: Becomes healthy, stops cleanly and keeps its data
+        run: |
+          set -euo pipefail
+          trap 'docker compose logs' ERR
+          exec_command() {
+            curl -sSf -H "Authorization: Bearer $SIDER_AUTH_TOKEN" \
+              -d "{\"command\":\"$1\"}" http://127.0.0.1:4001/api/exec
+          }
+          docker compose up -d --no-build --wait --wait-timeout 60
+          test "$(docker compose exec -T sider id -u)" = 10001
+          exec_command "PUT ci survives" | grep -F '"response":"OK"'
+          docker compose stop
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$(docker compose ps -aq sider)")" = 0
+          docker compose down
+          docker compose up -d --no-build --wait --wait-timeout 60
+          exec_command "GET ci" | grep -F '"response":"survives"'
+          docker compose down --volumes
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      # Generates next-env.d.ts and the route types, which are not in git.
+      - run: npx next typegen
+      - run: npx tsc --noEmit
+      - run: npm test
+      - run: npm run build

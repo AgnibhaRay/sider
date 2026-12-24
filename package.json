@@ -1,8 +1,8 @@
 {
   "name": "sider-project",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "private": true,
-  "description": "Sider v2 — Ultra-Fast LSM-Tree Persistent Key-Value Store & Real-Time Engine",
+  "description": "Scripts for the Sider website in web/",
   "scripts": {
     "dev": "npm --prefix web run dev",
     "build": "npm --prefix web run build",

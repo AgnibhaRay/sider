@@ -1,523 +1,272 @@
+// Command sider-bench measures Sider, Redis or any other RESP2 server with the
+// same code, so their results can be compared.
+//
+//	sider-bench --target sider=127.0.0.1:4000,TOKEN --target redis=127.0.0.1:6379
+//
+// Each client is a closed loop: it sends one batch of --pipeline commands and
+// waits for all replies before the next. The keys "sider-bench:*" are written
+// before the first workload, so every set replaces a value, and are deleted at
+// the end. The same --seed gives the same sequence of keys. The load generator
+// competes for CPU with servers on the same machine.
 package main
 
 import (
-	"bufio"
-	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
-	"net/http"
 	"os"
-	"sort"
+	"os/signal"
+	"runtime"
+	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 )
 
-type BenchConfig struct {
-	Host        string
-	TCPPort     int
-	HTTPPort    int
-	AuthToken   string
-	Concurrency int
-	KeyPrefix   string
-	ValSize     int
+type target struct {
+	name     string
+	addr     string
+	password string
 }
 
-type BenchResult struct {
-	Name        string
-	TotalOps    int
-	Concurrency int
-	Duration    time.Duration
-	OpsPerSec   float64
-	MinLat      time.Duration
-	AvgLat      time.Duration
-	P50Lat      time.Duration
-	P90Lat      time.Duration
-	P95Lat      time.Duration
-	P99Lat      time.Duration
-	MaxLat      time.Duration
-	Errors      int64
-}
-
-func printResult(r BenchResult) {
-	fmt.Printf("\n======================================================================\n")
-	fmt.Printf(" 📊 BENCHMARK: %s\n", r.Name)
-	fmt.Printf("======================================================================\n")
-	fmt.Printf("  • Total Completed Ops: %d ops\n", r.TotalOps)
-	fmt.Printf("  • Client Concurrency:  %d concurrent workers\n", r.Concurrency)
-	fmt.Printf("  • Total Wall Time:     %v\n", r.Duration.Round(time.Millisecond))
-	fmt.Printf("  • Throughput:          %.2f ops/sec\n", r.OpsPerSec)
-	fmt.Printf("  • Latency Distribution:\n")
-	fmt.Printf("      - Min:             %v\n", r.MinLat)
-	fmt.Printf("      - Median (P50):    %v\n", r.P50Lat)
-	fmt.Printf("      - 90th Percentile: %v\n", r.P90Lat)
-	fmt.Printf("      - 95th Percentile: %v\n", r.P95Lat)
-	fmt.Printf("      - 99th Percentile: %v\n", r.P99Lat)
-	fmt.Printf("      - Max:             %v\n", r.MaxLat)
-	fmt.Printf("      - Arithmetic Mean: %v\n", r.AvgLat)
-	fmt.Printf("  • Error Count:         %d\n", r.Errors)
-	fmt.Printf("======================================================================\n")
-}
-
-func calculateResult(name string, latencies []time.Duration, totalDuration time.Duration, concurrency int, errors int64) BenchResult {
-	if len(latencies) == 0 {
-		return BenchResult{Name: name, Duration: totalDuration, Concurrency: concurrency, Errors: errors}
+func parseTarget(s string) (target, error) {
+	name, rest, ok := strings.Cut(s, "=")
+	if !ok || name == "" {
+		return target{}, errors.New("want name=host:port[,password]")
 	}
-
-	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
-
-	var totalLat time.Duration
-	for _, l := range latencies {
-		totalLat += l
-	}
-
-	n := len(latencies)
-	p50 := latencies[int(float64(n)*0.50)]
-	p90 := latencies[int(float64(n)*0.90)]
-	p95 := latencies[int(float64(n)*0.95)]
-	p99 := latencies[int(float64(n)*0.99)]
-
-	return BenchResult{
-		Name:        name,
-		TotalOps:    n,
-		Concurrency: concurrency,
-		Duration:    totalDuration,
-		OpsPerSec:   float64(n) / totalDuration.Seconds(),
-		MinLat:      latencies[0],
-		AvgLat:      totalLat / time.Duration(n),
-		P50Lat:      p50,
-		P90Lat:      p90,
-		P95Lat:      p95,
-		P99Lat:      p99,
-		MaxLat:      latencies[n-1],
-		Errors:      errors,
-	}
-}
-
-func connectTCP(cfg BenchConfig) (net.Conn, *bufio.Reader, error) {
-	addr := fmt.Sprintf("%s:%d", cfg.Host, cfg.TCPPort)
-	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	addr, password, _ := strings.Cut(rest, ",")
+	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, nil, err
+		return target{}, err
 	}
+	if host == "" || port == "" {
+		return target{}, errors.New("want name=host:port[,password]")
+	}
+	return target{name: name, addr: addr, password: password}, nil
+}
 
-	reader := bufio.NewReader(conn)
-	if cfg.AuthToken != "" {
-		if _, err := conn.Write([]byte(fmt.Sprintf("AUTH %s\r\n", cfg.AuthToken))); err != nil {
-			conn.Close()
-			return nil, nil, err
+var workloadNames = []string{"set", "get-hit", "get-miss", "mixed"}
+
+func parseWorkloads(s string) ([]string, error) {
+	names := strings.Split(s, ",")
+	for i, name := range names {
+		names[i] = strings.TrimSpace(name)
+		if !slices.Contains(workloadNames, names[i]) {
+			return nil, fmt.Errorf("unknown workload %q; choose from %s", names[i], strings.Join(workloadNames, ", "))
 		}
-		resp, err := reader.ReadString('\n')
-		if err != nil || !strings.Contains(resp, "OK") {
-			conn.Close()
-			return nil, nil, fmt.Errorf("auth failed: %v, resp: %s", err, resp)
+	}
+	return names, nil
+}
+
+type options struct {
+	targets   []target
+	workloads []string
+	load      load
+	json      bool
+}
+
+func parseOptions(args []string, errOut io.Writer) (options, error) {
+	opts := options{}
+	flags := flag.NewFlagSet("sider-bench", flag.ContinueOnError)
+	flags.SetOutput(errOut)
+	flags.Func("target", "server to measure, as name=host:port[,password]; repeatable, required", func(s string) error {
+		t, err := parseTarget(s)
+		if err != nil {
+			return err
 		}
-	}
-
-	return conn, reader, nil
-}
-
-// 1. PING Baseline Benchmark (Network Stack & Protocol Loop)
-func RunPingBench(cfg BenchConfig, count int) BenchResult {
-	opsPerWorker := count / cfg.Concurrency
-	var wg sync.WaitGroup
-	var errCount int64
-
-	allLatencies := make([][]time.Duration, cfg.Concurrency)
-
-	start := time.Now()
-	for i := 0; i < cfg.Concurrency; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			conn, reader, err := connectTCP(cfg)
-			if err != nil {
-				atomic.AddInt64(&errCount, int64(opsPerWorker))
-				return
+		for _, other := range opts.targets {
+			if other.name == t.name {
+				return fmt.Errorf("target name %q is used twice", t.name)
 			}
-			defer conn.Close()
-
-			lats := make([]time.Duration, 0, opsPerWorker)
-			pingCmd := []byte("PING\r\n")
-
-			for j := 0; j < opsPerWorker; j++ {
-				t0 := time.Now()
-				if _, err := conn.Write(pingCmd); err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				if _, err := reader.ReadString('\n'); err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				lats = append(lats, time.Since(t0))
-			}
-			allLatencies[workerID] = lats
-		}(i)
-	}
-
-	wg.Wait()
-	duration := time.Since(start)
-
-	var flattened []time.Duration
-	for _, l := range allLatencies {
-		flattened = append(flattened, l...)
-	}
-
-	return calculateResult("PING (Loopback Network Stack & Protocol Parsing)", flattened, duration, cfg.Concurrency, errCount)
-}
-
-// 2. PUT Benchmark (Writes -> WAL Fsync + SkipList MemTable)
-func RunPutBench(cfg BenchConfig, count int) BenchResult {
-	opsPerWorker := count / cfg.Concurrency
-	var wg sync.WaitGroup
-	var errCount int64
-
-	valPayload := strings.Repeat("x", cfg.ValSize)
-	allLatencies := make([][]time.Duration, cfg.Concurrency)
-
-	start := time.Now()
-	for i := 0; i < cfg.Concurrency; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			conn, reader, err := connectTCP(cfg)
-			if err != nil {
-				atomic.AddInt64(&errCount, int64(opsPerWorker))
-				return
-			}
-			defer conn.Close()
-
-			lats := make([]time.Duration, 0, opsPerWorker)
-			for j := 0; j < opsPerWorker; j++ {
-				key := fmt.Sprintf("%s_%d_%d", cfg.KeyPrefix, workerID, j)
-				cmd := fmt.Sprintf("PUT %s %s\r\n", key, valPayload)
-
-				t0 := time.Now()
-				if _, err := conn.Write([]byte(cmd)); err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				resp, err := reader.ReadString('\n')
-				if err != nil || !strings.Contains(resp, "OK") {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				lats = append(lats, time.Since(t0))
-			}
-			allLatencies[workerID] = lats
-		}(i)
-	}
-
-	wg.Wait()
-	duration := time.Since(start)
-
-	var flattened []time.Duration
-	for _, l := range allLatencies {
-		flattened = append(flattened, l...)
-	}
-
-	return calculateResult("PUT (LSM Sequential WAL fsync & SkipList Insert)", flattened, duration, cfg.Concurrency, errCount)
-}
-
-// 3. GET Benchmark (Concurrent In-Memory SkipList Reads)
-func RunGetBench(cfg BenchConfig, count int) BenchResult {
-	opsPerWorker := count / cfg.Concurrency
-	var wg sync.WaitGroup
-	var errCount int64
-
-	// First ensure keys exist in MemTable
-	prepConn, prepReader, err := connectTCP(cfg)
-	if err == nil {
-		for i := 0; i < 50; i++ {
-			prepConn.Write([]byte(fmt.Sprintf("PUT cached_key_%d val_%d\r\n", i, i)))
-			prepReader.ReadString('\n')
 		}
-		prepConn.Close()
+		opts.targets = append(opts.targets, t)
+		return nil
+	})
+	workloads := flags.String("workloads", strings.Join(workloadNames, ","), "comma-separated: set, get-hit, get-miss, mixed (80% get-hit, 20% set)")
+	flags.IntVar(&opts.load.clients, "clients", 50, "concurrent connections")
+	flags.DurationVar(&opts.load.duration, "duration", 10*time.Second, "measured time per workload")
+	flags.DurationVar(&opts.load.warmup, "warmup", 2*time.Second, "unmeasured time before each workload")
+	flags.IntVar(&opts.load.valueSize, "value-size", 128, "value size in bytes")
+	flags.IntVar(&opts.load.keyspace, "keyspace", 100_000, "number of distinct keys")
+	flags.IntVar(&opts.load.pipeline, "pipeline", 1, "commands sent per round trip")
+	flags.Uint64Var(&opts.load.seed, "seed", 1, "seed for the key sequence")
+	flags.BoolVar(&opts.json, "json", false, "print the results as JSON on standard output")
+	if err := flags.Parse(args); err != nil {
+		return opts, err
 	}
-
-	allLatencies := make([][]time.Duration, cfg.Concurrency)
-
-	start := time.Now()
-	for i := 0; i < cfg.Concurrency; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			conn, reader, err := connectTCP(cfg)
-			if err != nil {
-				atomic.AddInt64(&errCount, int64(opsPerWorker))
-				return
-			}
-			defer conn.Close()
-
-			lats := make([]time.Duration, 0, opsPerWorker)
-			for j := 0; j < opsPerWorker; j++ {
-				key := fmt.Sprintf("cached_key_%d", j%50)
-				cmd := fmt.Sprintf("GET %s\r\n", key)
-
-				t0 := time.Now()
-				if _, err := conn.Write([]byte(cmd)); err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				_, err := reader.ReadString('\n')
-				if err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				lats = append(lats, time.Since(t0))
-			}
-			allLatencies[workerID] = lats
-		}(i)
+	var err error
+	if opts.workloads, err = parseWorkloads(*workloads); err != nil {
+		return opts, err
 	}
-
-	wg.Wait()
-	duration := time.Since(start)
-
-	var flattened []time.Duration
-	for _, l := range allLatencies {
-		flattened = append(flattened, l...)
+	l := opts.load
+	switch {
+	case flags.NArg() > 0:
+		return opts, fmt.Errorf("unexpected argument %q", flags.Arg(0))
+	case len(opts.targets) == 0:
+		return opts, errors.New("at least one --target is required")
+	case l.clients < 1 || l.pipeline < 1 || l.keyspace < 1 || l.valueSize < 1:
+		return opts, errors.New("--clients, --pipeline, --keyspace and --value-size must be at least 1")
+	case l.duration <= 0 || l.warmup < 0:
+		return opts, errors.New("--duration must be positive and --warmup not negative")
 	}
-
-	return calculateResult("GET (In-Memory SkipList Cache Hit Concurrency)", flattened, duration, cfg.Concurrency, errCount)
+	return opts, nil
 }
 
-// 4. MIXED 80/20 Workload Benchmark (80% GET, 20% PUT)
-func RunMixedBench(cfg BenchConfig, count int) BenchResult {
-	opsPerWorker := count / cfg.Concurrency
-	var wg sync.WaitGroup
-	var errCount int64
-
-	valPayload := strings.Repeat("m", cfg.ValSize)
-	allLatencies := make([][]time.Duration, cfg.Concurrency)
-
-	start := time.Now()
-	for i := 0; i < cfg.Concurrency; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			r := rand.New(rand.NewSource(time.Now().UnixNano() + int64(workerID)))
-			conn, reader, err := connectTCP(cfg)
-			if err != nil {
-				atomic.AddInt64(&errCount, int64(opsPerWorker))
-				return
-			}
-			defer conn.Close()
-
-			lats := make([]time.Duration, 0, opsPerWorker)
-			for j := 0; j < opsPerWorker; j++ {
-				key := fmt.Sprintf("mix_key_%d", j%100)
-				var cmd string
-
-				// 80% Read / 20% Write
-				if r.Float32() < 0.80 {
-					cmd = fmt.Sprintf("GET %s\r\n", key)
-				} else {
-					cmd = fmt.Sprintf("PUT %s %s\r\n", key, valPayload)
-				}
-
-				t0 := time.Now()
-				if _, err := conn.Write([]byte(cmd)); err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				_, err := reader.ReadString('\n')
-				if err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				lats = append(lats, time.Since(t0))
-			}
-			allLatencies[workerID] = lats
-		}(i)
-	}
-
-	wg.Wait()
-	duration := time.Since(start)
-
-	var flattened []time.Duration
-	for _, l := range allLatencies {
-		flattened = append(flattened, l...)
-	}
-
-	return calculateResult("MIXED (80% Concurrent Reads / 20% Concurrent Writes)", flattened, duration, cfg.Concurrency, errCount)
+type latency struct {
+	Min  float64 `json:"min"`
+	Mean float64 `json:"mean"`
+	P50  float64 `json:"p50"`
+	P90  float64 `json:"p90"`
+	P95  float64 `json:"p95"`
+	P99  float64 `json:"p99"`
+	P999 float64 `json:"p99_9"`
+	Max  float64 `json:"max"`
 }
 
-// 5. BLOOM FILTER MISS Benchmark (Querying Non-Existent Keys)
-func RunBloomMissBench(cfg BenchConfig, count int) BenchResult {
-	opsPerWorker := count / cfg.Concurrency
-	var wg sync.WaitGroup
-	var errCount int64
-
-	allLatencies := make([][]time.Duration, cfg.Concurrency)
-
-	start := time.Now()
-	for i := 0; i < cfg.Concurrency; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			conn, reader, err := connectTCP(cfg)
-			if err != nil {
-				atomic.AddInt64(&errCount, int64(opsPerWorker))
-				return
-			}
-			defer conn.Close()
-
-			lats := make([]time.Duration, 0, opsPerWorker)
-			for j := 0; j < opsPerWorker; j++ {
-				key := fmt.Sprintf("non_existent_random_key_%d_%d", workerID, j)
-				cmd := fmt.Sprintf("GET %s\r\n", key)
-
-				t0 := time.Now()
-				if _, err := conn.Write([]byte(cmd)); err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				_, err := reader.ReadString('\n')
-				if err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				lats = append(lats, time.Since(t0))
-			}
-			allLatencies[workerID] = lats
-		}(i)
-	}
-
-	wg.Wait()
-	duration := time.Since(start)
-
-	var flattened []time.Duration
-	for _, l := range allLatencies {
-		flattened = append(flattened, l...)
-	}
-
-	return calculateResult("BLOOM FILTER MISS (Rejection Speed for Non-Existent Keys)", flattened, duration, cfg.Concurrency, errCount)
+type result struct {
+	Target    string  `json:"target"`
+	Workload  string  `json:"workload"`
+	Ops       uint64  `json:"ops"`
+	Errors    uint64  `json:"errors"`
+	Error     string  `json:"first_error,omitempty"`
+	Seconds   float64 `json:"seconds"`
+	OpsPerSec float64 `json:"ops_per_sec"`
+	Latency   latency `json:"latency_us"`
 }
 
-// 6. HTTP REST Gateway Benchmark
-func RunHTTPGatewayBench(cfg BenchConfig, count int) BenchResult {
-	opsPerWorker := count / cfg.Concurrency
-	if opsPerWorker < 5 {
-		opsPerWorker = 5
-	}
-	var wg sync.WaitGroup
-	var errCount int64
-
-	client := &http.Client{
-		Transport: &http.Transport{
-			MaxIdleConns:        cfg.Concurrency * 2,
-			MaxIdleConnsPerHost: cfg.Concurrency * 2,
-			IdleConnTimeout:     30 * time.Second,
+func newResult(targetName, workload string, m measurement) result {
+	us := func(d time.Duration) float64 { return float64(d) / 1e3 }
+	h := &m.latencies
+	res := result{
+		Target: targetName, Workload: workload,
+		Ops: h.n, Errors: m.errors, Seconds: m.elapsed.Seconds(),
+		Latency: latency{
+			Min: float64(h.min) / 1e3, Mean: us(h.mean()), P50: us(h.percentile(50)), P90: us(h.percentile(90)),
+			P95: us(h.percentile(95)), P99: us(h.percentile(99)), P999: us(h.percentile(99.9)), Max: float64(h.max) / 1e3,
 		},
-		Timeout: 5 * time.Second,
 	}
+	if m.firstError != nil {
+		res.Error = m.firstError.Error()
+	}
+	if m.elapsed > 0 {
+		res.OpsPerSec = float64(h.n) / m.elapsed.Seconds()
+	}
+	return res
+}
 
-	targetURL := fmt.Sprintf("http://%s:%d/api/exec", cfg.Host, cfg.HTTPPort)
-	allLatencies := make([][]time.Duration, cfg.Concurrency)
+type targetReport struct {
+	Name       string            `json:"name"`
+	Address    string            `json:"address"`
+	Durability string            `json:"durability"`
+	Settings   map[string]string `json:"settings"`
+}
 
-	start := time.Now()
-	for i := 0; i < cfg.Concurrency; i++ {
-		wg.Add(1)
-		go func(workerID int) {
-			defer wg.Done()
-			lats := make([]time.Duration, 0, opsPerWorker)
-			for j := 0; j < opsPerWorker; j++ {
-				body := fmt.Sprintf(`{"command":"GET cached_key_0","token":"%s"}`, cfg.AuthToken)
-				t0 := time.Now()
-				req, err := http.NewRequest("POST", targetURL, bytes.NewBufferString(body))
-				if err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				req.Header.Set("Content-Type", "application/json")
+type report struct {
+	StartedAt     time.Time      `json:"started_at"`
+	Client        string         `json:"client"`
+	Clients       int            `json:"clients"`
+	Pipeline      int            `json:"pipeline"`
+	ValueSize     int            `json:"value_size"`
+	Keyspace      int            `json:"keyspace"`
+	Seed          uint64         `json:"seed"`
+	WarmupSeconds float64        `json:"warmup_seconds"`
+	Targets       []targetReport `json:"targets"`
+	Results       []result       `json:"results"`
+}
 
-				resp, err := client.Do(req)
-				if err != nil {
-					atomic.AddInt64(&errCount, 1)
-					continue
-				}
-				io.Copy(io.Discard, resp.Body)
-				resp.Body.Close()
-				lats = append(lats, time.Since(t0))
+var errResults = errors.New("some operations failed; the results are not valid")
+
+// run returns errResults if any operation failed.
+func run(ctx context.Context, opts options, out io.Writer) (err error) {
+	l := opts.load
+	rep := report{
+		StartedAt: time.Now().UTC(),
+		Client:    fmt.Sprintf("%s %s/%s, %d CPUs", runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.NumCPU()),
+		Clients:   l.clients, Pipeline: l.pipeline, ValueSize: l.valueSize, Keyspace: l.keyspace, Seed: l.seed,
+		WarmupSeconds: l.warmup.Seconds(),
+	}
+	printf := func(format string, args ...any) {
+		if !opts.json {
+			fmt.Fprintf(out, format, args...)
+		}
+	}
+	printf("%s\n%d clients, pipeline %d, %d byte values, %d keys, %v after %v of warmup, seed %d\n\n",
+		rep.Client, l.clients, l.pipeline, l.valueSize, l.keyspace, l.duration, l.warmup, l.seed)
+
+	for _, t := range opts.targets {
+		c, err := dial(ctx, t)
+		if err != nil {
+			return fmt.Errorf("target %s: %w", t.name, err)
+		}
+		settings, err := readSettings(c)
+		c.close()
+		if err != nil {
+			return fmt.Errorf("target %s: read settings: %w", t.name, err)
+		}
+		tr := targetReport{Name: t.name, Address: t.addr, Durability: durability(settings), Settings: settings}
+		rep.Targets = append(rep.Targets, tr)
+		printf("%s at %s\n  durability: %s\n", tr.Name, tr.Address, tr.Durability)
+
+		// Also after a failure or an interrupt, which has cancelled ctx.
+		defer func() {
+			if cleanErr := l.clean(context.Background(), t); cleanErr != nil && err == nil {
+				err = fmt.Errorf("target %s: remove the benchmark's keys: %w", t.name, cleanErr)
 			}
-			allLatencies[workerID] = lats
-		}(i)
+		}()
+		if err := l.fill(ctx, t); err != nil {
+			return fmt.Errorf("target %s: write the initial keys: %w", t.name, err)
+		}
 	}
 
-	wg.Wait()
-	duration := time.Since(start)
-
-	var flattened []time.Duration
-	for _, l := range allLatencies {
-		flattened = append(flattened, l...)
+	printf("\n%-10s %-9s %12s %10s %10s %10s %10s %10s %8s\n",
+		"target", "workload", "ops/s", "mean us", "p50 us", "p99 us", "p99.9 us", "max us", "errors")
+	failed := false
+	for _, workload := range opts.workloads {
+		for _, t := range opts.targets {
+			res := newResult(t.name, workload, l.measure(ctx, t, workload))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			rep.Results = append(rep.Results, res)
+			lat := res.Latency
+			printf("%-10s %-9s %12.0f %10.1f %10.1f %10.1f %10.1f %10.1f %8d\n",
+				res.Target, res.Workload, res.OpsPerSec, lat.Mean, lat.P50, lat.P99, lat.P999, lat.Max, res.Errors)
+			if res.Errors > 0 {
+				failed = true
+				printf("  first error: %s\n", res.Error)
+			}
+		}
 	}
-
-	return calculateResult("HTTP REST GATEWAY (/api/exec JSON over HTTP/1.1)", flattened, duration, cfg.Concurrency, errCount)
+	if opts.json {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+	}
+	if failed {
+		return errResults
+	}
+	return nil
 }
 
 func main() {
-	host := flag.String("host", "127.0.0.1", "Target Sider host")
-	tcpPort := flag.Int("port", 4100, "TCP port")
-	httpPort := flag.Int("http-port", 5100, "HTTP port")
-	token := flag.String("token", "sdr_live_793855e4ec0e70901bef05344264ba98", "Auth token")
-	concurrency := flag.Int("c", 100, "Concurrent clients")
-	valSize := flag.Int("valsize", 128, "Value payload size in bytes")
-	flag.Parse()
-
-	cfg := BenchConfig{
-		Host:        *host,
-		TCPPort:     *tcpPort,
-		HTTPPort:    *httpPort,
-		AuthToken:   *token,
-		Concurrency: *concurrency,
-		KeyPrefix:   "bench_key",
-		ValSize:     *valSize,
+	opts, err := parseOptions(os.Args[1:], os.Stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return
 	}
-
-	fmt.Printf("\n🚀 SIDER CLOUD BARE-METAL LOAD & CONCURRENCY BENCHMARK SUITE\n")
-	fmt.Printf("----------------------------------------------------------------------\n")
-	fmt.Printf(" Target Engine:       %s:%d (TCP) / :%d (HTTP)\n", cfg.Host, cfg.TCPPort, cfg.HTTPPort)
-	fmt.Printf(" Client Concurrency:  %d concurrent worker goroutines\n", cfg.Concurrency)
-	fmt.Printf(" Value Payload Size:  %d bytes\n", cfg.ValSize)
-	fmt.Printf("----------------------------------------------------------------------\n")
-
-	// Verify connectivity
-	testConn, _, err := connectTCP(cfg)
 	if err != nil {
-		fmt.Printf("❌ Failed to connect to Sider at %s:%d: %v\n", cfg.Host, cfg.TCPPort, err)
+		fmt.Fprintln(os.Stderr, "sider-bench:", err)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, opts, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, "sider-bench:", err)
 		os.Exit(1)
 	}
-	testConn.Close()
-	fmt.Printf("✅ Connected successfully to Sider engine on bare-metal host. Starting tests...\n")
-
-	// Suite 1: PING baseline (50,000 ops)
-	rPing := RunPingBench(cfg, 50000)
-	printResult(rPing)
-
-	// Suite 2: GET reads (50,000 ops)
-	rGet := RunGetBench(cfg, 50000)
-	printResult(rGet)
-
-	// Suite 3: BLOOM MISS (50,000 ops)
-	rMiss := RunBloomMissBench(cfg, 50000)
-	printResult(rMiss)
-
-	// Suite 4: MIXED 80/20 (5,000 ops)
-	rMixed := RunMixedBench(cfg, 5000)
-	printResult(rMixed)
-
-	// Suite 5: PUT writes with NVMe WAL sync (1,000 ops)
-	rPut := RunPutBench(cfg, 1000)
-	printResult(rPut)
-
-	// Suite 6: HTTP REST Gateway (2,000 ops)
-	rHTTP := RunHTTPGatewayBench(cfg, 2000)
-	printResult(rHTTP)
-
-	fmt.Printf("\n🏆 ALL BARE-METAL BENCHMARK SUITES COMPLETED SUCCESSFULLY.\n")
 }

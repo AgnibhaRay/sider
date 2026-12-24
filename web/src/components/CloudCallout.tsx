@@ -1,5 +1,3 @@
-"use client";
-
 import React from "react";
 
 interface CloudCalloutProps {
@@ -35,13 +33,5 @@ export function CloudCallout({
         <span aria-hidden="true">&rarr;</span>
       </a>
     </div>
-  );
-}
-
-export function RegionChip({ children }: { children: React.ReactNode }) {
-  return (
-    <code className="font-mono text-[12px] text-[#a3b1ff] bg-white/10 px-1.5 py-0.5 rounded-[4px]">
-      {children}
-    </code>
   );
 }

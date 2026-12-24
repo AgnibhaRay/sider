@@ -1,8 +1,8 @@
 "use client";
 
 import React, { useEffect, useRef, useState } from "react";
-
-export type AnimationVariant = "swoop-up" | "drop" | "whoop-in" | "swoop-left" | "swoop-right";
+import { prefersReducedMotion } from "@/lib/motion";
+import { REVEAL, type AnimationVariant } from "./reveal";
 
 interface ScrollRevealProps {
   children: React.ReactNode;
@@ -43,7 +43,7 @@ export function ScrollReveal({
   }, []);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!enableTilt || !ref.current) return;
+    if (!enableTilt || !ref.current || prefersReducedMotion()) return;
     const rect = ref.current.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
@@ -75,33 +75,6 @@ export function ScrollReveal({
     setGlarePos((prev) => ({ ...prev, opacity: 0 }));
   };
 
-  // Base state and animated state mapping
-  const getTransformClasses = () => {
-    switch (variant) {
-      case "drop":
-        return isVisible
-          ? "opacity-100 translate-y-0 scale-100 rotate-0 blur-none"
-          : "opacity-0 -translate-y-16 scale-95 -rotate-1 blur-sm";
-      case "whoop-in":
-        return isVisible
-          ? "opacity-100 translate-y-0 scale-100 blur-none"
-          : "opacity-0 translate-y-10 scale-85 blur-md";
-      case "swoop-left":
-        return isVisible
-          ? "opacity-100 translate-x-0 scale-100 blur-none"
-          : "opacity-0 -translate-x-16 scale-95 blur-sm";
-      case "swoop-right":
-        return isVisible
-          ? "opacity-100 translate-x-0 scale-100 blur-none"
-          : "opacity-0 translate-x-16 scale-95 blur-sm";
-      case "swoop-up":
-      default:
-        return isVisible
-          ? "opacity-100 translate-y-0 scale-100 rotate-x-0 blur-none"
-          : "opacity-0 translate-y-20 scale-95 -rotate-x-12 blur-md";
-    }
-  };
-
   return (
     <div
       ref={ref}
@@ -113,7 +86,7 @@ export function ScrollReveal({
         transitionTimingFunction: "cubic-bezier(0.16, 1, 0.3, 1)",
         transformStyle: "preserve-3d",
       }}
-      className={`relative transition-all duration-1000 ${getTransformClasses()} ${className}`}
+      className={`relative transition-all duration-1000 ${REVEAL[variant][isVisible ? "shown" : "hidden"]} ${className}`}
     >
       {/* Specular Glare Flare */}
       {enableTilt && (

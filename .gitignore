@@ -38,3 +38,9 @@ go.work.sum
 .DS_Store
 __pycache__/
 /sider-bench
+
+# Sider data
+/data/
+*.wal
+*.wal.*
+*.class
