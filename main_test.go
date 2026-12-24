@@ -1,305 +1,380 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
+	"flag"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 	"time"
+
+	"github.com/AgnibhaRay/sider/v2/engine"
 )
 
-var originalWalContent []byte
+const testTimeout = 20 * time.Second
 
+// TestMain lets tests run this binary as the real server process.
 func TestMain(m *testing.M) {
-	if data, err := os.ReadFile(WALFile); err == nil {
-		originalWalContent = data
+	if os.Getenv("SIDER_TEST_RUN_MAIN") == "1" {
+		main()
 	}
-	code := m.Run()
-	os.RemoveAll(DataDir)
-	if originalWalContent != nil {
-		_ = os.WriteFile(WALFile, originalWalContent, 0644)
-	} else {
-		_ = os.Remove(WALFile)
-	}
-	os.Exit(code)
+	os.Exit(m.Run())
 }
 
-func cleanupTestFiles() {
-	os.Remove(WALFile)
-	os.RemoveAll(DataDir)
+func noEnv(string) (string, bool) { return "", false }
+
+func envMap(m map[string]string) func(string) (string, bool) {
+	return func(name string) (string, bool) { v, ok := m[name]; return v, ok }
 }
 
-func TestBloomFilter(t *testing.T) {
-	bf := NewBloomFilter()
-	bf.Add("apple")
-	bf.Add("banana")
-
-	if !bf.MayContain("apple") {
-		t.Errorf("expected bloom filter to contain 'apple'")
-	}
-	if !bf.MayContain("banana") {
-		t.Errorf("expected bloom filter to contain 'banana'")
-	}
-	if bf.MayContain("cherry") {
-		t.Logf("note: false positive on cherry")
-	}
+// instance is a running server.
+type instance struct {
+	tcp, web string
+	log      *logBuffer
+	wait     func() int // blocks until the server has exited
 }
 
-func TestEngineBasicCRUD(t *testing.T) {
-	cleanupTestFiles()
-	defer cleanupTestFiles()
-
-	engine := NewEngine()
-
-	// Put and Get
-	engine.Put("k1", "v1")
-	if val := engine.Get("k1"); val != "v1" {
-		t.Fatalf("expected v1, got %s", val)
-	}
-
-	// Overwrite
-	engine.Put("k1", "v2")
-	if val := engine.Get("k1"); val != "v2" {
-		t.Fatalf("expected v2, got %s", val)
-	}
-
-	// Delete
-	engine.Delete("k1")
-	if val := engine.Get("k1"); val != "(nil)" {
-		t.Fatalf("expected (nil) after delete, got %s", val)
-	}
+// logBuffer collects the log and announces the addresses in the ready line.
+type logBuffer struct {
+	mu    sync.Mutex
+	buf   bytes.Buffer
+	ready chan [2]string
 }
 
-func TestEngineTTL(t *testing.T) {
-	cleanupTestFiles()
-	defer cleanupTestFiles()
-
-	engine := NewEngine()
-
-	// Put with TTL
-	engine.PutWithTTL("tempKey", "tempVal", 50*time.Millisecond)
-	if val := engine.Get("tempKey"); val != "tempVal" {
-		t.Fatalf("expected tempVal, got %s", val)
-	}
-
-	ttl := engine.TTL("tempKey")
-	if ttl < 0 {
-		t.Fatalf("expected positive ttl, got %d", ttl)
-	}
-
-	// Wait for expiration
-	time.Sleep(70 * time.Millisecond)
-	if val := engine.Get("tempKey"); val != "(nil)" {
-		t.Fatalf("expected expired key to return (nil), got %s", val)
-	}
-	if ttl := engine.TTL("tempKey"); ttl != -2 {
-		t.Fatalf("expected ttl -2 for expired key, got %d", ttl)
-	}
-
-	// Persistent key has TTL -1
-	engine.Put("permKey", "permVal")
-	if ttl := engine.TTL("permKey"); ttl != -1 {
-		t.Fatalf("expected ttl -1 for persistent key, got %d", ttl)
-	}
-
-	// Expire existing key
-	ok := engine.Expire("permKey", 50*time.Millisecond)
-	if !ok {
-		t.Fatalf("expected Expire to succeed")
-	}
-	time.Sleep(70 * time.Millisecond)
-	if val := engine.Get("permKey"); val != "(nil)" {
-		t.Fatalf("expected permKey to expire, got %s", val)
-	}
-}
-
-func TestEngineClearPrefix(t *testing.T) {
-	cleanupTestFiles()
-	defer cleanupTestFiles()
-
-	engine := NewEngine()
-
-	engine.Put("cache:user:1", "alice")
-	engine.Put("cache:user:2", "bob")
-	engine.Put("cache:order:100", "order_data")
-
-	cleared := engine.ClearPrefix("cache:user:")
-	if cleared < 2 {
-		t.Fatalf("expected at least 2 keys cleared, got %d", cleared)
-	}
-
-	if val := engine.Get("cache:user:1"); val != "(nil)" {
-		t.Fatalf("expected cache:user:1 to be cleared, got %s", val)
-	}
-	if val := engine.Get("cache:user:2"); val != "(nil)" {
-		t.Fatalf("expected cache:user:2 to be cleared, got %s", val)
-	}
-	if val := engine.Get("cache:order:100"); val != "order_data" {
-		t.Fatalf("expected cache:order:100 to remain, got %s", val)
-	}
-}
-
-func TestBrokerPubSub(t *testing.T) {
-	broker := NewBroker()
-	clientConn, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
-
-	client := &Client{conn: serverConn}
-	broker.Subscribe(client, "test-channel")
-
-	go func() {
-		delivered := broker.Publish("test-channel", "hello-world")
-		if delivered != 1 {
-			t.Errorf("expected 1 delivered, got %d", delivered)
+func (l *logBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.buf.Write(p)
+	for _, line := range bytes.Split(p, []byte("\n")) {
+		var entry struct{ Msg, TCP, HTTP string }
+		if json.Unmarshal(line, &entry) == nil && entry.Msg == "sider is ready" {
+			l.ready <- [2]string{entry.TCP, entry.HTTP}
 		}
-	}()
+	}
+	return len(p), nil
+}
 
-	buf := make([]byte, 64)
-	n, err := clientConn.Read(buf)
+func (l *logBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func dirArgs(dir string) []string {
+	return []string{"--port", "127.0.0.1:0", "--http-port", "127.0.0.1:0", "--log-format", "json",
+		"--data-dir", filepath.Join(dir, "data"), "--wal-file", filepath.Join(dir, "sider.wal")}
+}
+
+func startInstance(t *testing.T, args ...string) (instance, context.CancelFunc) {
+	t.Helper()
+	ctx, stop := context.WithCancel(context.Background())
+	log := &logBuffer{ready: make(chan [2]string, 1)}
+	exit := make(chan int, 1)
+	go func() { exit <- run(ctx, args, noEnv, io.Discard, log) }()
+	wait := sync.OnceValue(func() int { return <-exit })
+	t.Cleanup(func() { stop(); wait() })
+	return awaitReady(t, log, wait), stop
+}
+
+func awaitReady(t *testing.T, log *logBuffer, wait func() int) instance {
+	t.Helper()
+	select {
+	case addrs := <-log.ready:
+		return instance{addrs[0], addrs[1], log, wait}
+	case <-time.After(testTimeout):
+		t.Fatalf("server did not start:\n%s", log)
+		return instance{}
+	}
+}
+
+// session sends line commands over one connection.
+func (i instance) session(t *testing.T) func(cmd string) string {
+	t.Helper()
+	conn, err := net.Dial("tcp", i.tcp)
 	if err != nil {
-		t.Fatalf("failed to read message: %v", err)
+		t.Fatal(err)
 	}
-	msg := string(buf[:n])
-	if msg != "MESSAGE test-channel hello-world\n" {
-		t.Fatalf("unexpected message: %s", msg)
-	}
-
-	broker.Unsubscribe(client, "test-channel")
-	delivered := broker.Publish("test-channel", "dropped")
-	if delivered != 0 {
-		t.Fatalf("expected 0 delivered after unsubscribe, got %d", delivered)
-	}
-}
-
-func TestEngineAuth(t *testing.T) {
-	testDir := "data_test_auth"
-	testWal := "wal_test_auth.wal"
-	defer os.RemoveAll(testDir)
-	defer os.Remove(testWal)
-
-	engine := NewEngineWithConfig(testDir, testWal, "secret-pass-123")
-	clientConn, serverConn := net.Pipe()
-	defer clientConn.Close()
-	defer serverConn.Close()
-
-	client := &Client{
-		conn:          serverConn,
-		authenticated: false,
-		remoteAddr:    "127.0.0.1:9999",
-	}
-
-	// 1. Without auth, PUT should be rejected
-	resp := executeCommand(engine, client, "PUT secret-key value")
-	if resp != "ERR NOAUTH Authentication required" {
-		t.Fatalf("expected NOAUTH error, got %s", resp)
-	}
-
-	// 2. PING should be allowed
-	resp = executeCommand(engine, client, "PING")
-	if resp != "PONG" {
-		t.Fatalf("expected PONG, got %s", resp)
-	}
-
-	// 3. Wrong password should fail
-	resp = executeCommand(engine, client, "AUTH wrong-password")
-	if resp != "ERR invalid password" {
-		t.Fatalf("expected invalid password error, got %s", resp)
-	}
-	if client.authenticated {
-		t.Fatalf("client should not be authenticated")
-	}
-
-	// 4. Correct password should succeed
-	resp = executeCommand(engine, client, "AUTH secret-pass-123")
-	if resp != "OK" {
-		t.Fatalf("expected OK, got %s", resp)
-	}
-	if !client.authenticated {
-		t.Fatalf("client should now be authenticated")
-	}
-
-	// 5. Subsequent commands should succeed
-	resp = executeCommand(engine, client, "PUT auth-k1 auth-v1")
-	if resp != "OK" {
-		t.Fatalf("expected OK after auth, got %s", resp)
-	}
-	resp = executeCommand(engine, client, "GET auth-k1")
-	if resp != "auth-v1" {
-		t.Fatalf("expected auth-v1, got %s", resp)
-	}
-}
-
-func TestEngineStatsAndKeyListing(t *testing.T) {
-	testDir := "data_test_stats"
-	testWal := "wal_test_stats.wal"
-	defer os.RemoveAll(testDir)
-	defer os.Remove(testWal)
-
-	engine := NewEngineWithConfig(testDir, testWal, "")
-	engine.Put("users:1", "Alice")
-	engine.Put("users:2", "Bob")
-	engine.PutWithTTL("session:xyz", "active", 60*time.Second)
-
-	keys := engine.ListKeys("")
-	if len(keys) != 3 {
-		t.Fatalf("expected 3 keys, got %d", len(keys))
-	}
-
-	stats := engine.Stats()
-	if stats["status"] != "online" {
-		t.Fatalf("expected status online, got %v", stats["status"])
-	}
-	if stats["memtable_entries"].(int) != 3 {
-		t.Fatalf("expected 3 memtable entries, got %v", stats["memtable_entries"])
-	}
-}
-
-func TestHTTPExecAPI(t *testing.T) {
-	testDir := "data_test_http"
-	testWal := "wal_test_http.wal"
-	defer os.RemoveAll(testDir)
-	defer os.Remove(testWal)
-
-	engine := NewEngineWithConfig(testDir, testWal, "http-token")
-
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var payload struct {
-			Command string `json:"command"`
-			Token   string `json:"token"`
+	t.Cleanup(func() { conn.Close() })
+	conn.SetDeadline(time.Now().Add(testTimeout))
+	r := bufio.NewReader(conn)
+	return func(cmd string) string {
+		t.Helper()
+		io.WriteString(conn, cmd+"\n")
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("%s: %v", cmd, err)
 		}
-		json.NewDecoder(r.Body).Decode(&payload)
+		return strings.TrimSuffix(line, "\n")
+	}
+}
 
-		authenticated := engine.AuthToken == "" || payload.Token == engine.AuthToken
-		virtualClient := &Client{
-			authenticated: authenticated,
-			remoteAddr:    "127.0.0.1:8888",
+func expect(t *testing.T, ask func(string) string, steps ...string) {
+	t.Helper()
+	for i := 0; i < len(steps); i += 2 {
+		if got := ask(steps[i]); got != steps[i+1] {
+			t.Errorf("%s: got %q, want %q", steps[i], got, steps[i+1])
 		}
+	}
+}
 
-		resp := executeCommand(engine, virtualClient, payload.Command)
-		json.NewEncoder(w).Encode(map[string]interface{}{"response": resp})
-	})
-
-	// Test with valid token
-	body, _ := json.Marshal(map[string]string{
-		"command": "PUT cloud:key cloud:val",
-		"token":   "http-token",
-	})
-	req := httptest.NewRequest(http.MethodPost, "/api/exec", bytes.NewReader(body))
-	rec := httptest.NewRecorder()
-	handler.ServeHTTP(rec, req)
-
-	var res map[string]interface{}
-	json.NewDecoder(rec.Body).Decode(&res)
-	if res["response"] != "OK" {
-		t.Fatalf("expected OK from HTTP exec, got %v", res["response"])
+func TestDataSurvivesRestart(t *testing.T) {
+	dir := t.TempDir()
+	server, stop := startInstance(t, dirArgs(dir)...)
+	expect(t, server.session(t),
+		"PUT k1 v1", "OK", "PUT k1 v2", "OK", "GET k1", "v2",
+		"PUT gone x", "OK", "DEL gone", "OK",
+		"PUTEX brief 1 x", "OK", "PUTEX long 1000 y", "OK",
+		"PUT cache:user:1 alice", "OK", "PUT cache:user:2 bob", "OK", "PUT cache:order:100 o", "OK",
+		"CLEAR cache:user:", "CLEARED 2",
+	)
+	stop()
+	if code := server.wait(); code != 0 {
+		t.Fatalf("exit code %d:\n%s", code, server.log)
 	}
 
-	// Verify key was set in engine
-	if val := engine.Get("cloud:key"); val != "cloud:val" {
-		t.Fatalf("expected cloud:val, got %s", val)
+	server, _ = startInstance(t, dirArgs(dir)...)
+	time.Sleep(time.Second) // until "brief" has expired
+	expect(t, server.session(t),
+		"GET k1", "v2", "TTL k1", "-1", "GET gone", "(nil)",
+		"GET brief", "(nil)", "TTL brief", "-2", "GET long", "y",
+		"GET cache:user:1", "(nil)", "GET cache:user:2", "(nil)", "GET cache:order:100", "o",
+	)
+}
+
+func TestTokenProtectsBothPorts(t *testing.T) {
+	dir := t.TempDir()
+	tokenFile := filepath.Join(dir, "token")
+	if err := os.WriteFile(tokenFile, []byte("file-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	server, _ := startInstance(t, append(dirArgs(dir), "--auth-token-file", tokenFile, "--name", "prod")...)
+	expect(t, server.session(t),
+		"PUT k v", "ERR NOAUTH Authentication required", "AUTH nope", "ERR invalid password",
+		"AUTH file-token", "OK", "PUT k v", "OK", "GET k", "v",
+	)
+	get := func(token string) (int, string) {
+		req, _ := http.NewRequest("GET", "http://"+server.web+"/api/stats", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	if status, _ := get("nope"); status != http.StatusUnauthorized {
+		t.Errorf("wrong token: %d", status)
+	}
+	status, body := get("file-token")
+	if status != http.StatusOK || !strings.Contains(body, `"name":"prod"`) || !strings.Contains(body, `"memtable_entries":1`) {
+		t.Errorf("stats: %d %s", status, body)
+	}
+	if strings.Contains(server.log.String(), "file-token") {
+		t.Error("the token was logged")
+	}
+}
+
+func TestSignalStopsTheProcessCleanly(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot deliver SIGTERM to a process")
+	}
+	dir := t.TempDir()
+	for _, sig := range []os.Signal{syscall.SIGTERM, os.Interrupt} {
+		cmd := exec.Command(os.Args[0], dirArgs(dir)...)
+		cmd.Env = append(os.Environ(), "SIDER_TEST_RUN_MAIN=1")
+		log := &logBuffer{ready: make(chan [2]string, 1)}
+		cmd.Stderr = log
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		wait := sync.OnceValue(func() int { cmd.Wait(); return cmd.ProcessState.ExitCode() })
+		t.Cleanup(func() { cmd.Process.Kill(); wait() })
+		server := awaitReady(t, log, wait)
+		ask := server.session(t)
+		ask("SUBSCRIBE idle") // an idle subscriber must not hold up the exit
+		expect(t, server.session(t), "PUT k "+sig.String(), "OK")
+
+		start := time.Now()
+		cmd.Process.Signal(sig)
+		if code := wait(); code != 0 {
+			t.Fatalf("%v: exit code %d:\n%s", sig, code, log)
+		}
+		if took := time.Since(start); took > shutdownTimeout/2 {
+			t.Errorf("%v: exit took %v", sig, took)
+		}
+		db, err := engine.Open(engine.Options{Dir: filepath.Join(dir, "data"), WALPath: filepath.Join(dir, "sider.wal")})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e, err := db.Get("k"); err != nil || string(e.Value) != sig.String() {
+			t.Errorf("%v: got %q %v", sig, e.Value, err)
+		}
+		db.Close()
+	}
+}
+
+func TestStartupFailures(t *testing.T) {
+	dir := t.TempDir()
+	server, _ := startInstance(t, dirArgs(dir)...)
+	blocked := filepath.Join(dir, "a-file")
+	os.WriteFile(blocked, nil, 0o600)
+	fresh := func(extra ...string) []string { return append(dirArgs(t.TempDir()), extra...) }
+
+	for _, test := range []struct {
+		name string
+		args []string
+		code int
+		want string
+	}{
+		{"directory in use", dirArgs(dir), 1, "in use by another process"},
+		{"data dir is a file", fresh("--data-dir", blocked), 1, "cannot open the database in " + blocked},
+		{"port taken", fresh("--port", server.tcp), 1, "cannot listen for clients (--port)"},
+		{"HTTP port taken", fresh("--http-port", server.web), 1, "cannot listen for HTTP (--http-port)"},
+		{"bad flag", []string{"--nope"}, 2, "nope"},
+		{"bad value", []string{"--sync", "sometimes"}, 2, "not always, interval or never"},
+	} {
+		var stderr bytes.Buffer
+		ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+		code := run(ctx, test.args, noEnv, io.Discard, &stderr)
+		if ctx.Err() != nil {
+			t.Errorf("%s: the server started", test.name)
+		}
+		cancel()
+		if code != test.code || !strings.Contains(stderr.String(), test.want) {
+			t.Errorf("%s: exit code %d, output %s", test.name, code, &stderr)
+		}
+	}
+}
+
+func TestVersionAndHelp(t *testing.T) {
+	var out bytes.Buffer
+	if code := run(context.Background(), []string{"--version"}, noEnv, &out, io.Discard); code != 0 || out.String() != "sider "+version+"\n" {
+		t.Errorf("--version: %d %q", code, &out)
+	}
+	var help bytes.Buffer
+	if code := run(context.Background(), []string{"-h"}, noEnv, io.Discard, &help); code != 0 || !strings.Contains(help.String(), "-auth-token-file") {
+		t.Errorf("-h: %d %s", code, &help)
+	}
+}
+
+func TestExposureWarning(t *testing.T) {
+	for _, test := range []struct {
+		ip, token string
+		warn      bool
+	}{
+		{"127.0.0.1", "", false}, {"::1", "", false}, {"::", "", true}, {"0.0.0.0", "", true}, {"10.0.0.5", "", true}, {"::", "tok", false},
+	} {
+		var log bytes.Buffer
+		addr := &net.TCPAddr{IP: net.ParseIP(test.ip), Port: 4000}
+		warnIfExposed(slog.New(slog.NewTextHandler(&log, nil)), config{authToken: test.token}, "TCP", addr)
+		if got := strings.Contains(log.String(), "WITHOUT AUTHENTICATION"); got != test.warn {
+			t.Errorf("%s with token %q: warned = %v", test.ip, test.token, got)
+		}
+	}
+}
+
+func TestParseConfigDefaults(t *testing.T) {
+	c, err := parseConfig(nil, noEnv, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := config{
+		port: "127.0.0.1:4000", httpPort: "127.0.0.1:4001", dataDir: "data", walFile: "sider.wal", name: "sider-primary",
+		memtableBytes: 8 << 20, sync: "always", syncMode: engine.SyncAlways, syncInterval: 100 * time.Millisecond,
+		maxClients: 10000, logFormat: "text",
+	}
+	if !reflect.DeepEqual(c, want) {
+		t.Errorf("got  %+v\nwant %+v", c, want)
+	}
+}
+
+func TestListenAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"4000": "127.0.0.1:4000", ":4000": ":4000", "0.0.0.0:4000": "0.0.0.0:4000", "db.internal:4000": "db.internal:4000",
+		"[::1]:4000": "[::1]:4000", "": "",
+	} {
+		if got, err := listenAddress(in); err != nil || got != want {
+			t.Errorf("%q: got %q, %v, want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"abc", ":http", "70000", ":-1", "tcp://10.0.0.1:4000", "::1", "host:"} {
+		if got, err := listenAddress(in); err == nil {
+			t.Errorf("%q accepted as %q", in, got)
+		}
+	}
+}
+
+func TestFlagsAndEnvironment(t *testing.T) {
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	os.WriteFile(tokenFile, []byte(" from-file \n"), 0o600)
+	emptyFile := filepath.Join(t.TempDir(), "empty")
+	os.WriteFile(emptyFile, []byte("\n"), 0o600)
+
+	for _, test := range []struct {
+		name  string
+		args  []string
+		env   map[string]string
+		check func(c config) bool
+		err   string
+	}{
+		{name: "supervisor's flags", args: []string{"--port", ":4100", "--http-port", ":5100", "--data-dir", "/d/data", "--wal-file", "/d/sider.wal", "--auth-token", "t", "--name", "n", "--memtable-limit", "50"},
+			check: func(c config) bool {
+				return c.port == ":4100" && c.httpPort == ":5100" && filepath.ToSlash(c.dataDir) == "/d/data" && filepath.ToSlash(c.walFile) == "/d/sider.wal" &&
+					c.authToken == "t" && c.name == "n" && c.memtableLimit == 50
+			}},
+		{name: "HTTP disabled", args: []string{"--http-port", ""}, check: func(c config) bool { return c.httpPort == "" }},
+		{name: "HTTP disabled by the environment", env: map[string]string{"SIDER_HTTP_PORT": ""}, check: func(c config) bool { return c.httpPort == "" }},
+		{name: "environment", env: map[string]string{"SIDER_PORT": ":7000", "SIDER_MAX_CLIENTS": "5", "SIDER_IDLE_TIMEOUT": "2m", "SIDER_SYNC": "interval", "SIDER_SYNC_INTERVAL": "1s", "SIDER_AUTH_TOKEN": "e", "SIDER_MEMTABLE_BYTES": "1024", "SIDER_LOG_FORMAT": "json", "SIDER_CORS_ORIGINS": "https://a, https://b/"},
+			check: func(c config) bool {
+				return c.port == ":7000" && c.maxClients == 5 && c.idleTimeout == 2*time.Minute && c.syncMode == engine.SyncInterval &&
+					c.syncInterval == time.Second && c.authToken == "e" && c.memtableBytes == 1024 && c.logFormat == "json" &&
+					reflect.DeepEqual(splitList(c.corsOrigins), []string{"https://a", "https://b"})
+			}},
+		{name: "flag wins", args: []string{"--port", "1", "--sync=never"}, env: map[string]string{"SIDER_PORT": "2", "SIDER_SYNC": "always"},
+			check: func(c config) bool { return c.port == "127.0.0.1:1" && c.syncMode == engine.SyncNever }},
+		{name: "token file", args: []string{"--auth-token-file", tokenFile}, check: func(c config) bool { return c.authToken == "from-file" }},
+		{name: "token file flag beats token variable", args: []string{"--auth-token-file", tokenFile}, env: map[string]string{"SIDER_AUTH_TOKEN": "e"},
+			check: func(c config) bool { return c.authToken == "from-file" }},
+		{name: "token flag beats file variable", args: []string{"--auth-token", "f"}, env: map[string]string{"SIDER_AUTH_TOKEN_FILE": tokenFile},
+			check: func(c config) bool { return c.authToken == "f" }},
+		{name: "two tokens", args: []string{"--auth-token", "a", "--auth-token-file", tokenFile}, err: "both set"},
+		{name: "empty token file", args: []string{"--auth-token-file", emptyFile}, err: "is empty"},
+		{name: "missing token file", args: []string{"--auth-token-file", emptyFile + "x"}, err: "auth-token-file"},
+		{name: "token with a space", args: []string{"--auth-token", "a b"}, err: "must not contain spaces"},
+		{name: "bad variable", env: map[string]string{"SIDER_MAX_CLIENTS": "many"}, err: "SIDER_MAX_CLIENTS"},
+		{name: "certificate without key", args: []string{"--tls-cert", "x"}, err: "set together"},
+		{name: "missing certificate", args: []string{"--tls-cert", "/none/c", "--tls-key", "/none/k"}, err: "TLS certificate"},
+		{name: "no port", args: []string{"--port", ""}, err: "port"},
+		{name: "negative limit", args: []string{"--memtable-limit", "-1"}, err: "negative"},
+		{name: "stray argument", args: []string{"serve"}, err: "unexpected argument"},
+	} {
+		c, err := parseConfig(test.args, envMap(test.env), io.Discard)
+		switch {
+		case test.err != "":
+			if err == nil || !strings.Contains(err.Error(), test.err) {
+				t.Errorf("%s: got error %v, want %q", test.name, err, test.err)
+			}
+		case err != nil:
+			t.Errorf("%s: %v", test.name, err)
+		case !test.check(c):
+			t.Errorf("%s: got %+v", test.name, c)
+		}
+	}
+	if _, err := parseConfig([]string{"-h"}, noEnv, io.Discard); err != flag.ErrHelp {
+		t.Errorf("-h: %v", err)
 	}
 }
