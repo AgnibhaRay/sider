@@ -127,6 +127,7 @@ type wal struct {
 
 	mu    sync.Mutex // held while syncing or replacing file
 	file  vfs.File
+	lost  error      // of the first sync that failed; guarded by mu
 	dirty atomic.Bool
 	syncs atomic.Uint64
 }
@@ -214,15 +215,20 @@ func (w *wal) sync() error {
 	return w.syncLocked()
 }
 
+// syncLocked fails for good once it has failed. The kernel may have dropped what
+// it could not write, and a later sync would report success without it.
 func (w *wal) syncLocked() error {
+	if w.lost != nil {
+		return w.lost
+	}
 	if !w.dirty.Swap(false) {
 		return nil
 	}
 	w.syncs.Add(1)
 	if err := w.file.Sync(); err != nil {
-		return fatalError{fmt.Errorf("sync WAL: %w", err)}
+		w.lost = fatalError{fmt.Errorf("sync WAL: %w", err)}
 	}
-	return nil
+	return w.lost
 }
 
 // rotate starts the next segment. The current one is synced first in every

@@ -791,6 +791,13 @@ func (h *torture) faults() {
 	}
 	h.fault.Disable()
 	h.logf("fault removed, fired %d times", h.fault.Fired())
+	// The interval syncer may have run into it, but not have said so yet.
+	h.db.wal.mu.Lock()
+	lost := h.db.wal.lost
+	h.db.wal.mu.Unlock()
+	if lost != nil {
+		eventually(h.t, "a failed sync stopped writes", func() bool { return h.db.failure() != nil })
+	}
 	h.check()
 	health := h.db.Health()
 	if h.disk.Crashed() {

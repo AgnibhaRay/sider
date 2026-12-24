@@ -639,3 +639,19 @@ func TestHealthNeedsRoomForTheWriteThatFailed(t *testing.T) {
 		t.Errorf("a probe left %d bytes", n)
 	}
 }
+
+// The interval syncer may fail just before a rotation, which must not take the
+// segment for durable: recovery accepts a torn tail only in the newest one.
+func TestNoRotationAfterAFailedSync(t *testing.T) {
+	db, ffs := faulty(t, Options{Sync: SyncInterval, SyncInterval: time.Hour})
+	mustPut(t, db, "k", "1")
+	ffs.Add(vfs.FaultRule{Op: vfs.OpSync, Path: "sider.wal.*", Nth: 1})
+	if err := db.wal.sync(); err == nil {
+		t.Fatal("the sync did not fail")
+	}
+	wantErr(t, db.Flush(bg), ErrReadOnly)
+	wantErr(t, db.Put("k", nil, 0), ErrReadOnly)
+	if n := db.wal.num; n != 1 {
+		t.Errorf("writing to segment %d", n)
+	}
+}
