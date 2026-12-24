@@ -20,7 +20,6 @@ function random(seed: number) {
 interface Stroke {
   d: string;
   width: number;
-  depth: number;
 }
 
 const n = (v: number) => v.toFixed(1);
@@ -36,7 +35,7 @@ function grow() {
     const y2 = y + Math.sin(angle) * length * (down ? 0.72 : 0.86);
     const cx = x + Math.cos(angle + bend) * length * 0.55;
     const cy = y + Math.sin(angle + bend) * length * 0.5;
-    strokes.push({ d: `M${n(x)} ${n(y)}Q${n(cx)} ${n(cy)} ${n(x2)} ${n(y2)}`, width, depth });
+    strokes.push({ d: `M${n(x)} ${n(y)}Q${n(cx)} ${n(cy)} ${n(x2)} ${n(y2)}`, width });
     if (depth === (down ? 5 : 6)) {
       if (!down) leaves.push({ x: x2, y: y2, r: 3.5 + rnd() * 5, filled: rnd() > 0.42 });
       return;
@@ -106,14 +105,7 @@ export function LsmTree() {
       />
       <g fill="none" stroke="var(--slate)" strokeLinecap="round">
         {strokes.map((s, i) => (
-          <path
-            key={i}
-            d={s.d}
-            strokeWidth={n(s.width)}
-            pathLength={1}
-            className={styles.stroke}
-            style={{ animationDelay: `${s.depth * 130}ms` }}
-          />
+          <path key={i} d={s.d} strokeWidth={n(s.width)} />
         ))}
       </g>
       {leaves.map((l, i) => (
@@ -125,8 +117,6 @@ export function LsmTree() {
           fill={l.filled ? "var(--clay)" : "var(--ivory)"}
           stroke="var(--slate)"
           strokeWidth="1.8"
-          className={styles.leaf}
-          style={{ animationDelay: `${850 + (i % 16) * 35}ms` }}
         />
       ))}
     </svg>

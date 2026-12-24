@@ -1,5 +1,5 @@
 /* A release announcement: one serif reading column on ivory, with figures that
-   break out wider. The drawing at the top is the only loud thing on the page. */
+   break out wider. The film at the top is the only loud thing on the page. */
 .page {
   --ivory: #faf9f5;
   --oat: #f0eee6;
@@ -139,12 +139,40 @@
   margin-top: 32px;
 }
 .plate {
+  position: relative;
   max-width: 1200px;
   margin: 0 auto;
   width: calc(100% - 40px);
   background: var(--sage);
   border-radius: 24px;
   overflow: hidden;
+}
+.plate video {
+  display: block;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 1600 / 854;
+  object-fit: cover;
+}
+.plate button {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+  background: var(--ivory);
+  color: var(--slate);
+}
+.plate button:hover {
+  background: var(--oat);
+}
+.drawing {
+  overflow: hidden;
+  border-radius: 20px;
+  background: var(--sage);
 }
 .tree {
   display: block;
@@ -463,6 +491,9 @@
   }
 }
 @media (max-width: 640px) {
+  .plate video {
+    aspect-ratio: 4 / 3;
+  }
   /* Room for Sider and Redis side by side without scrolling */
   .table {
     min-width: 560px;
@@ -523,34 +554,8 @@
     height: 32px;
   }
   /* The whole tree at phone width would be too small to read */
-  .plate .tree {
+  .drawing .tree {
     width: 150%;
     margin-left: -25%;
-  }
-}
-
-/* The tree is drawn once, from the trunk out. Without motion it is simply there. */
-@media (prefers-reduced-motion: no-preference) {
-  .stroke {
-    stroke-dasharray: 1;
-    animation: draw 0.7s ease-out backwards;
-  }
-  .leaf {
-    transform-box: fill-box;
-    transform-origin: center;
-    animation: sprout 0.35s ease-out backwards;
-  }
-}
-@keyframes draw {
-  from {
-    stroke-dashoffset: 1;
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-@keyframes sprout {
-  from {
-    transform: scale(0);
   }
 }

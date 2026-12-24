@@ -5,6 +5,7 @@ import { REPO_URL, SITES } from "@/lib/site";
 import { SiderLogo } from "../SiderLogo";
 import { BenchmarkTable, MixedChart, mixedRatio } from "./BenchmarkTable";
 import { GetStarted } from "./GetStarted";
+import { HeroVideo } from "./HeroVideo";
 import { LsmTree } from "./LsmTree";
 import styles from "./release.module.css";
 
@@ -99,9 +100,7 @@ export function ReleasePage() {
           </div>
         </div>
 
-        <figure className={styles.plate}>
-          <LsmTree />
-        </figure>
+        <HeroVideo />
 
         <article className={styles.article}>
           <p>
@@ -185,6 +184,16 @@ export function ReleasePage() {
               </tbody>
             </table>
           </div>
+        </figure>
+
+        <figure className={styles.figure}>
+          <div className={styles.drawing}>
+            <LsmTree />
+          </div>
+          <figcaption>
+            A log-structured merge tree. New keys arrive as leaves. Underground they lie in sorted tables, which are
+            merged into fewer and longer ones the deeper they go.
+          </figcaption>
         </figure>
 
         <article className={styles.article}>
