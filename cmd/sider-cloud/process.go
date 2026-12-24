@@ -18,6 +18,8 @@ import (
 
 const maxLogBytes = 10 << 20
 
+var errRestart = errors.New("restart requested")
+
 func (i *instance) logPath() string { return filepath.Join(i.rec.dir(), "instance.log") }
 
 // supervise keeps the database's process running until a stop is requested.
@@ -36,6 +38,9 @@ func (s *Supervisor) supervise(inst *instance) {
 			s.setStatus(inst, statusStopped, "")
 			return
 		}
+		if err == errRestart {
+			continue
+		}
 		select {
 		case inst.failed <- err:
 		default:
@@ -52,6 +57,9 @@ func (s *Supervisor) supervise(inst *instance) {
 			timer.Stop()
 			s.setStatus(inst, statusStopped, "")
 			return
+		case gone := <-inst.restart:
+			timer.Stop()
+			close(gone)
 		case <-timer.C:
 		}
 		backoff = min(backoff*2, s.cfg.maxBackoff)
@@ -64,9 +72,9 @@ func (s *Supervisor) setStatus(inst *instance, status, lastError string) {
 	inst.status, inst.lastError = status, lastError
 }
 
-// runChild runs the process once. It returns nil if it was stopped on request
-// and an error if it could not start or exited by itself. Either way no process
-// is left.
+// runChild runs the process once. It returns nil if it was stopped on request,
+// errRestart if it is to be started again, and another error if it could not start
+// or exited by itself. In no case is a process left.
 func (s *Supervisor) runChild(inst *instance) error {
 	select {
 	case <-inst.stop:
@@ -95,7 +103,9 @@ func (s *Supervisor) runChild(inst *instance) error {
 		"--wal-file", rec.WALPath,
 		"--name", rec.Name,
 	)
-	cmd.Env = childEnv(rec.Token)
+	s.mu.Lock()
+	cmd.Env = childEnv(inst.token)
+	s.mu.Unlock()
 	cmd.Stdout, cmd.Stderr = out, out
 	cmd.SysProcAttr = childAttr()
 	if err := cmd.Start(); err != nil {
@@ -110,6 +120,20 @@ func (s *Supervisor) runChild(inst *instance) error {
 	healthy := make(chan struct{})
 	go s.waitHealthy(ctx, rec, healthy)
 
+	end := func() {
+		if err := terminate(cmd.Process); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			s.cfg.log.Warn("could not signal the process", "database", rec.ID, "error", err)
+		}
+		deadline := time.NewTimer(s.cfg.stopTimeout)
+		defer deadline.Stop()
+		select {
+		case <-exited:
+		case <-deadline.C:
+			s.cfg.log.Warn("process ignored the request to stop; killing it", "database", rec.ID)
+			cmd.Process.Kill()
+			<-exited
+		}
+	}
 	for {
 		select {
 		case <-healthy:
@@ -124,19 +148,14 @@ func (s *Supervisor) runChild(inst *instance) error {
 			}
 			return fmt.Errorf("process exited: %w", err)
 
+		case gone := <-inst.restart:
+			s.setStatus(inst, statusRestarting, "")
+			end()
+			close(gone)
+			return errRestart
+
 		case <-inst.stop:
-			if err := terminate(cmd.Process); err != nil && !errors.Is(err, os.ErrProcessDone) {
-				s.cfg.log.Warn("could not signal the process", "database", rec.ID, "error", err)
-			}
-			deadline := time.NewTimer(s.cfg.stopTimeout)
-			defer deadline.Stop()
-			select {
-			case <-exited:
-			case <-deadline.C:
-				s.cfg.log.Warn("process ignored the request to stop; killing it", "database", rec.ID)
-				cmd.Process.Kill()
-				<-exited
-			}
+			end()
 			return nil
 		}
 	}
@@ -167,11 +186,13 @@ func (s *Supervisor) waitHealthy(ctx context.Context, rec record, healthy chan<-
 }
 
 // childEnv passes the token out of sight of process listings, and keeps the
-// supervisor's own secret from the children.
+// supervisor's own secret from the children. A backup directory belongs to one
+// server, so the children cannot all inherit it.
 func childEnv(token string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "SIDER_CLOUD_") && !strings.HasPrefix(kv, "SIDER_AUTH_TOKEN") {
+		if !strings.HasPrefix(kv, "SIDER_CLOUD_") && !strings.HasPrefix(kv, "SIDER_AUTH_TOKEN") &&
+			!strings.HasPrefix(kv, "SIDER_BACKUP_DIR=") {
 			env = append(env, kv)
 		}
 	}

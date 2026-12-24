@@ -79,6 +79,7 @@ func init() { // not a literal: COMMAND refers to the table
 		}},
 		{"clear", 2, "write", 0, 0, 0, (*conn).cmdClear},
 		{"compact", 1, "admin", 0, 0, 0, func(c *conn, _ [][]byte) { c.srv.startCompaction(); c.buf.simple("OK") }},
+		{"backup", -1, "admin", 0, 0, 0, (*conn).cmdBackup},
 	} {
 		respCommands[cmd.name] = &cmd
 	}
@@ -195,7 +196,7 @@ func (c *conn) login(user, token string) bool {
 		c.buf.fail(errWrongPass)
 		return false
 	}
-	c.authed = true
+	c.authenticated()
 	return true
 }
 
@@ -819,6 +820,22 @@ func (c *conn) incrBy(key []byte, delta int64) {
 func (c *conn) cmdClear(args [][]byte) {
 	if n, err := c.srv.store.ClearPrefix(string(args[1])); c.check(err) {
 		c.buf.integer(int64(n))
+	}
+}
+
+// cmdBackup replies with the name once the backup is durable. Only this
+// connection waits for it.
+func (c *conn) cmdBackup(args [][]byte) {
+	if len(args) > 2 {
+		c.wrongArity("backup")
+		return
+	}
+	name := newBackupName(time.Now())
+	if len(args) == 2 {
+		name = string(args[1])
+	}
+	if c.check(c.srv.backup(name)) {
+		c.buf.bulkString(name)
 	}
 }
 

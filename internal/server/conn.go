@@ -3,12 +3,14 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"runtime/debug"
 	"time"
 )
@@ -19,8 +21,11 @@ const (
 	// A pipeline of writes that each wait for the disk can run for seconds. Its
 	// client must not take that for a dead server.
 	flushEvery = 100 * time.Millisecond
-	// Longest line accepted from a client that has not authenticated.
-	unauthLine = 64 << 10
+	// Longest line, HTTP body or RESP command accepted from a client that has not
+	// authenticated.
+	unauthLine = 16 << 10
+	// The first byte of a TLS connection.
+	tlsHandshake = 0x16
 )
 
 var (
@@ -35,10 +40,14 @@ type conn struct {
 	raw     net.Conn // the socket; closing it never blocks
 	nc      net.Conn // raw, or TLS over it
 	r       *bufio.Reader
-	w       *bufio.Writer
+	w       *bufio.Writer // over out
+	out     *replyWriter
 	id      uint64
 	name    string
 	authed  bool
+	authBy  time.Time     // when to give up on a client that has not authenticated
+	waiting *list.Element // in srv.unauthed, or nil; guarded by srv.mu
+	timed   bool          // a read deadline is set
 	quit    bool
 	sub     *subscriber // nil until the first SUBSCRIBE
 	subDone chan struct{}
@@ -48,8 +57,18 @@ type conn struct {
 
 func (s *Server) startConn(raw net.Conn) {
 	s.mu.Lock()
-	if s.closing || len(s.conns) >= s.cfg.MaxClients {
-		full := !s.closing
+	full := !s.closing && len(s.conns) >= s.cfg.MaxClients
+	if oldest := s.unauthed.Front(); full && oldest != nil {
+		// Anyone can open connections; only clients can authenticate. Those who
+		// have not may not keep the others out.
+		c := s.unauthed.Remove(oldest).(*conn)
+		c.waiting = nil
+		delete(s.conns, c)
+		c.raw.Close()
+		full = false
+		s.stats.reject(s.log, "TCP")
+	}
+	if s.closing || full {
 		s.mu.Unlock()
 		// Closed without a message: the protocol is not known yet, and a line
 		// client would take a RESP error for a value.
@@ -60,11 +79,16 @@ func (s *Server) startConn(raw net.Conn) {
 		return
 	}
 	c := &conn{srv: s, raw: raw, nc: raw, id: s.stats.connections.Add(1), authed: s.cfg.AuthToken == ""}
+	if !c.authed {
+		c.authBy = time.Now().Add(s.authTimeout)
+		c.waiting = s.unauthed.PushBack(c)
+	}
 	if s.cfg.TLS != nil {
 		c.nc = tls.Server(raw, s.cfg.TLS)
 	}
 	c.r = bufio.NewReaderSize(connReader{c}, connBufferSize)
-	c.w = bufio.NewWriterSize(&deadlineWriter{c.nc, s.cfg.WriteTimeout}, connBufferSize)
+	c.out = &replyWriter{c: c}
+	c.w = bufio.NewWriterSize(c.out, connBufferSize)
 	s.conns[c] = struct{}{}
 	s.background.Add(1)
 	s.mu.Unlock()
@@ -78,6 +102,7 @@ func (c *conn) serve() {
 		c.nc.Close()
 		s.mu.Lock()
 		delete(s.conns, c)
+		c.leaveWaitingLocked()
 		s.mu.Unlock()
 		s.stats.clients.Add(-1)
 		s.background.Done()
@@ -94,14 +119,40 @@ func (c *conn) serve() {
 			return
 		}
 	}
-	first, err := c.r.Peek(1)
-	if err != nil {
+	for {
+		first, err := c.r.Peek(1)
+		if err != nil {
+			return
+		}
+		switch first[0] {
+		case '\r', '\n': // means nothing in either protocol
+			c.r.Discard(1)
+			continue
+		case '*':
+			c.serveRESP()
+		case tlsHandshake:
+			// Not only a mistake: a web server can put commands in the session
+			// ticket that a browser repeats in its first message, in clear text.
+			s.log.Warn("closed a connection that speaks TLS to a port without TLS", "addr", c.addr())
+		default:
+			c.serveLines()
+		}
 		return
 	}
-	if first[0] == '*' {
-		c.serveRESP()
-	} else {
-		c.serveLines()
+}
+
+// authenticated lifts the restrictions on clients that have not authenticated.
+func (c *conn) authenticated() {
+	c.authed = true
+	c.srv.mu.Lock()
+	defer c.srv.mu.Unlock()
+	c.leaveWaitingLocked()
+}
+
+func (c *conn) leaveWaitingLocked() {
+	if c.waiting != nil {
+		c.srv.unauthed.Remove(c.waiting)
+		c.waiting = nil
 	}
 }
 
@@ -111,6 +162,7 @@ func (c *conn) addr() string { return c.raw.RemoteAddr().String() }
 func (c *conn) finishWrites() {
 	if c.sub == nil {
 		c.w.Flush()
+		c.out.drain()
 		return
 	}
 	c.srv.broker.drop(c.sub)
@@ -136,12 +188,15 @@ func (r connReader) Read(p []byte) (int, error) {
 		}
 		c.flushed = time.Now()
 	}
-	if idle := c.srv.cfg.IdleTimeout; idle > 0 {
-		var deadline time.Time
-		if c.sub == nil || c.srv.subscriptionCount(c.sub) == 0 {
-			deadline = time.Now().Add(idle)
-		}
+	var deadline time.Time
+	if !c.authed {
+		deadline = c.authBy
+	} else if idle := c.srv.cfg.IdleTimeout; idle > 0 && (c.sub == nil || c.srv.subscriptionCount(c.sub) == 0) {
+		deadline = time.Now().Add(idle)
+	}
+	if c.timed || !deadline.IsZero() {
 		c.raw.SetReadDeadline(deadline)
+		c.timed = !deadline.IsZero()
 	}
 	if c.srv.ctx.Err() != nil {
 		return 0, errShuttingDown
@@ -153,6 +208,81 @@ func (s *Server) subscriptionCount(sub *subscriber) int {
 	s.broker.mu.RLock()
 	defer s.broker.mu.RUnlock()
 	return len(sub.channels)
+}
+
+const (
+	// How long a write may hold up the connection before a goroutine takes over.
+	writePatience = 10 * time.Millisecond
+	// Replies that may wait for a client that is not reading them. Until then its
+	// commands are still run.
+	maxQueuedReplies = 64 << 20
+)
+
+// replyWriter writes to the client. Many clients send a whole pipeline before
+// they read the first reply. If the server stopped reading as soon as a write
+// blocks, neither side would ever continue. So from the first write that does not
+// go through at once, a goroutine writes and replies queue up.
+type replyWriter struct {
+	c      *conn
+	queue  *outbox // nil while writes go through
+	done   chan struct{}
+	direct bool // never queue
+}
+
+func (w *replyWriter) Write(p []byte) (int, error) {
+	if w.direct {
+		return patientWriter{w.c}.Write(p)
+	}
+	if w.queue == nil {
+		sent := 0
+		// A TLS connection is unusable after a write that timed out.
+		if w.c.nc == w.c.raw {
+			var err error
+			w.c.raw.SetWriteDeadline(time.Now().Add(writePatience))
+			if sent, err = w.c.raw.Write(p); !errors.Is(err, os.ErrDeadlineExceeded) {
+				return sent, err
+			}
+		}
+		w.queue = newOutbox(maxQueuedReplies, func() { w.c.raw.Close() })
+		w.done = make(chan struct{})
+		go func() {
+			defer close(w.done)
+			w.queue.run(bufio.NewWriterSize(patientWriter{w.c}, connBufferSize))
+		}()
+		w.queue.reply(bytes.Clone(p[sent:]))
+		return len(p), nil
+	}
+	w.queue.reply(bytes.Clone(p))
+	return len(p), nil
+}
+
+// waitForSpace waits until no more than limit bytes are queued. It returns false
+// if the connection has been cut.
+func (w *replyWriter) waitForSpace(limit int) bool {
+	return w.queue == nil || w.queue.waitUntil(limit)
+}
+
+// drain waits until everything has been sent, or cannot be. Later writes wait for
+// the client.
+func (w *replyWriter) drain() {
+	w.direct = true
+	if w.queue != nil {
+		w.queue.close()
+		<-w.done
+	}
+}
+
+// patientWriter waits for the client, but reports one that is stuck.
+type patientWriter struct{ c *conn }
+
+func (w patientWriter) Write(p []byte) (int, error) {
+	s := w.c.srv
+	n, err := (&deadlineWriter{w.c.nc, s.cfg.WriteTimeout}).Write(p)
+	if errors.Is(err, os.ErrDeadlineExceeded) {
+		s.stats.stuckClients.Add(1)
+		s.log.Warn("closing a connection whose client does not read its replies", "addr", w.c.addr())
+	}
+	return n, err
 }
 
 // deadlineWriter fails when the peer accepts no data for the timeout. Large
@@ -173,6 +303,19 @@ func (w *deadlineWriter) Write(p []byte) (int, error) {
 			return written, err
 		}
 	}
+}
+
+// waitForSpace holds up the next command while too many replies are queued. It
+// returns false if the connection has been cut.
+func (c *conn) waitForSpace() bool {
+	if c.sub != nil {
+		return c.sub.out.waitForSpace()
+	}
+	limit := maxQueuedReplies
+	if !c.authed {
+		limit = unauthLine
+	}
+	return c.out.waitForSpace(limit)
 }
 
 // send queues a reply. p may be reused afterwards.
@@ -196,6 +339,7 @@ func (c *conn) send(p []byte) {
 func (c *conn) subscriber(resp bool) *subscriber {
 	if c.sub == nil {
 		c.w.Flush() // a failure is sticky and ends run below
+		c.out.drain()
 		c.sub = &subscriber{
 			out:      newOutbox(c.srv.cfg.SubscriberQueueBytes, func() { c.raw.Close() }),
 			resp:     resp,
@@ -242,8 +386,8 @@ func (c *conn) serveLines() {
 		if err != nil {
 			return
 		}
-		if c.sub != nil {
-			c.sub.out.waitForSpace()
+		if !c.waitForSpace() {
+			return
 		}
 		if reply, ok := s.execLine(session, line); ok {
 			c.send([]byte(reply + "\n"))
@@ -284,7 +428,7 @@ func (c *conn) serveRESP() {
 		bulk := 2 * max(s.cfg.MaxValueBytes, s.cfg.MaxKeyBytes)
 		limits := respLimits{maxRESPArgs, bulk, max(maxRequestBytes, 2*int64(bulk))}
 		if !c.authed {
-			limits = respLimits{unauthArgs, unauthBulk, unauthArgs * (unauthBulk + argOverhead)}
+			limits = respLimits{unauthArgs, unauthBulk, unauthLine + unauthArgs*argOverhead}
 		}
 		args, err := readCommand(c.r, limits)
 		var malformed protocolError
@@ -300,8 +444,8 @@ func (c *conn) serveRESP() {
 		if len(args) == 0 {
 			continue
 		}
-		if c.sub != nil {
-			c.sub.out.waitForSpace()
+		if !c.waitForSpace() {
+			return
 		}
 		c.buf = c.buf[:0]
 		c.execRESP(args)

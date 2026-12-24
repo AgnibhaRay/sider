@@ -40,6 +40,7 @@ const (
 	// The kinds from here on are run on their own, not as part of a group.
 	reqClear
 	reqRotate
+	reqProbe
 )
 
 // request is one queued write. The leader fills in the results.
@@ -93,6 +94,9 @@ func (db *DB) submit(r *request) (ok bool, n int64, err error) {
 		db.lead()
 	}
 	ok, n, err = r.ok, r.n, r.err
+	if err != nil && r.kind < reqRotate && (errors.Is(err, ErrStorage) || errors.Is(err, ErrReadOnly)) {
+		db.writeFailures.Add(1)
+	}
 	*r = request{wake: r.wake}
 	requestPool.Put(r)
 	return ok, n, err
@@ -136,9 +140,7 @@ func (db *DB) lead() {
 	// Rotating now rather than on the next write keeps a full memtable from
 	// sitting around, and the cost away from writers already answered.
 	if db.failure() == nil && db.memFull() {
-		if err := db.rotate(false); err != nil {
-			db.log.Warn("sider: could not start a new memtable; will retry", "err", err)
-		}
+		db.rotate(false) // a failure is logged, and the next write tries again
 	}
 
 	db.qmu.Lock()
@@ -170,6 +172,18 @@ func (db *DB) commit(group []*request) {
 			r.err = db.rotate(true)
 		}
 		r.n = int64(db.lastSeq)
+		return
+	case reqProbe:
+		if db.memFull() {
+			r.err = db.rotate(false)
+		}
+		if r.err == nil {
+			if err := db.wal.probe(); err != nil {
+				r.err = db.storageError(err)
+			} else if db.writeErr.Swap(nil) != nil {
+				db.log.Info("sider: writes work again")
+			}
+		}
 		return
 	case reqClear:
 		r.n, r.err = db.clearPrefix(r.key)
@@ -268,14 +282,20 @@ func (db *DB) write() error {
 }
 
 // storageError makes err an ErrStorage, stopping writes for good if it is
-// fatal.
+// fatal. Otherwise Health reports it until writes work again. It is logged only
+// the first time, because on a full disk every write fails.
 func (db *DB) storageError(err error) error {
 	var fatal fatalError
 	if errors.As(err, &fatal) {
 		db.fail(err)
 		return fmt.Errorf("%w: %w", ErrStorage, db.failure())
 	}
-	return fmt.Errorf("%w: %w", ErrStorage, err)
+	err = fmt.Errorf("%w: %w", ErrStorage, err)
+	if db.writeErr.CompareAndSwap(nil, &err) {
+		db.log.Error("sider: writes are failing", "err", err)
+		kick(db.probeKick)
+	}
+	return err
 }
 
 func (db *DB) memFull() bool {

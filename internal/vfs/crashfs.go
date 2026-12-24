@@ -661,6 +661,17 @@ func (f *crashFile) Sync() error {
 	return nil
 }
 
+// loseWrites is a failed fsync on Linux: the pages that could not be written can
+// still be read, but count as clean, so that later syncs succeed without them.
+// Only writing them again makes them durable.
+func (f *crashFile) loseWrites() {
+	f.fs.mu.Lock()
+	defer f.fs.mu.Unlock()
+	if !f.fs.crashed {
+		f.node.pend = slices.DeleteFunc(f.node.pend, func(op crashDataOp) bool { return op.data != nil })
+	}
+}
+
 func (f *crashFile) Stat() (fs.FileInfo, error) {
 	defer f.fs.mu.Unlock()
 	if err := f.begin("stat"); err != nil {

@@ -10,7 +10,8 @@
 #   docker cp old:/root/data/. sider-data/tables/
 #   docker cp old:/root/sider.wal sider-data/sider.wal
 #   sudo chown -R 10001:10001 sider-data
-#   docker run -v "$PWD/sider-data:/data" -e SIDER_AUTH_TOKEN=... sider
+#   docker run -d -p 127.0.0.1:4000:4000 -p 127.0.0.1:4001:4001 \
+#     -v "$PWD/sider-data:/data" -e SIDER_AUTH_TOKEN=... sider
 #
 # The first start converts the files and keeps the originals in
 # /data/tables/legacy-backup.
@@ -27,16 +28,17 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w ${VERSION:+-X main.version=
 FROM alpine:3.24
 RUN addgroup -S -g 10001 sider \
  && adduser -S -D -H -h /data -u 10001 -G sider sider \
- && mkdir -p /data/tables \
- && chown -R 10001:10001 /data \
- && chmod 700 /data /data/tables
+ && mkdir -p /data/tables /backups \
+ && chown -R 10001:10001 /data /backups \
+ && chmod 700 /data /data/tables /backups
 COPY --from=build /out/sider /usr/local/bin/sider
 
 # Numeric, so that Kubernetes can verify runAsNonRoot.
 USER 10001:10001
 WORKDIR /data
 # A new named volume takes over the ownership set above. A bind-mounted
-# directory must be writable by uid 10001.
+# directory must be writable by uid 10001. The same goes for /backups, which is
+# only used if you mount it and set SIDER_BACKUP_DIR=/backups.
 VOLUME /data
 EXPOSE 4000 4001
 STOPSIGNAL SIGTERM

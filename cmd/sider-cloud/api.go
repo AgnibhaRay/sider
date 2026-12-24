@@ -64,6 +64,7 @@ func newAPI(sup *Supervisor, adminToken string, log *slog.Logger) http.Handler {
 	private.HandleFunc("POST /api/databases", a.create)
 	private.HandleFunc("GET /api/databases/{id}", a.get)
 	private.HandleFunc("DELETE /api/databases/{id}", a.delete)
+	private.HandleFunc("POST /api/databases/{id}/token", a.rotateToken)
 	private.HandleFunc("GET /api/databases/{id}/stats", a.toChild)
 	private.HandleFunc("GET /api/databases/{id}/keys", a.toChild)
 	private.HandleFunc("GET /api/databases/{id}/events", a.events)
@@ -150,6 +151,15 @@ func (a *api) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted", "id": id})
+}
+
+func (a *api) rotateToken(w http.ResponseWriter, r *http.Request) {
+	db, err := a.sup.RotateToken(r.PathValue("id"), requestScope(r))
+	if err != nil {
+		a.fail(w, "rotate token", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, db)
 }
 
 func (a *api) exec(w http.ResponseWriter, r *http.Request) {

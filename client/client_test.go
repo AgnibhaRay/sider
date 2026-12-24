@@ -244,6 +244,50 @@ func TestAuth(t *testing.T) {
 	if _, err := none.Get(ctx, "k"); !errors.As(err, &refused) || !strings.Contains(string(refused), "NOAUTH") {
 		t.Fatalf("no token: %v", err)
 	}
+	if err := none.Ping(ctx); !errors.As(err, &refused) || !strings.Contains(string(refused), "NOAUTH") {
+		t.Fatalf("Ping without a token: %v", err)
+	}
+	if err := good.Ping(ctx); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Connecting takes several round trips. A timeout that is long enough for a
+// command but not for that must not keep the pool empty for good.
+func TestConnectingOutlivesTheCaller(t *testing.T) {
+	checkLeaks(t)
+	f := startFake(t, func(f *Fake) {
+		f.token = "tok"
+		f.intercept = func(_ *fakeConn, args []string) bool {
+			if args[0] == "AUTH" {
+				time.Sleep(200 * time.Millisecond)
+			}
+			return false
+		}
+	})
+	c := newTestClient(t, Options{Addr: f.Addr, Token: "tok", PoolSize: 1})
+	get := func() error {
+		ctx, cancel := context.WithTimeout(testContext(t), 50*time.Millisecond)
+		defer cancel()
+		_, err := c.Get(ctx, "k")
+		return err
+	}
+	start := time.Now()
+	if err := get(); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first call: %v", err)
+	}
+	if took := time.Since(start); took > 150*time.Millisecond {
+		t.Fatalf("the caller waited %v", took)
+	}
+	eventually(t, "a later call finds the connection", func() bool { return errors.Is(get(), ErrNil) })
+	if n := f.acceptedConns(); n != 1 {
+		t.Fatalf("%d connections were made", n)
+	}
+
+	// Closing the client ends a dial nobody waits for.
+	c = newTestClient(t, Options{Addr: f.Addr, Token: "tok"})
+	get()
+	c.Close()
 }
 
 func TestTLS(t *testing.T) {
@@ -423,6 +467,53 @@ func TestCancelInterruptsAndDiscards(t *testing.T) {
 	}
 }
 
+// A backup or a large CLEAR may keep the server silent for longer than
+// ReadTimeout, which must still apply to whatever uses the connection next.
+func TestSlowCommandsWaitLongerThanReadTimeout(t *testing.T) {
+	checkLeaks(t)
+	f := startFake(t, func(f *Fake) {
+		f.intercept = func(fc *fakeConn, args []string) bool {
+			switch {
+			case args[0] == "BACKUP" && len(args) == 1:
+				time.Sleep(300 * time.Millisecond)
+				fc.send(bulk("chosen"))
+			case args[0] == "CLEAR":
+				time.Sleep(300 * time.Millisecond)
+				fc.send(":7\r\n")
+			case args[0] == "BACKUP" && args[1] == "mine":
+				fc.send(bulk("mine"))
+			case args[0] == "BACKUP":
+				fc.send("-ERR another backup is running\r\n")
+			case args[0] == "GET" && args[1] == "silent":
+			default:
+				return false
+			}
+			return true
+		}
+	})
+	c := newTestClient(t, Options{Addr: f.Addr, PoolSize: 1, ReadTimeout: 100 * time.Millisecond})
+	ctx := testContext(t)
+	if name, err := c.Backup(ctx, ""); name != "chosen" || err != nil {
+		t.Fatalf("Backup = %q, %v", name, err)
+	}
+	if name, err := c.Backup(ctx, "mine"); name != "mine" || err != nil {
+		t.Fatalf("Backup = %q, %v", name, err)
+	}
+	if n, err := c.ClearPrefix(ctx, "p:"); n != 7 || err != nil {
+		t.Fatalf("ClearPrefix = %d, %v", n, err)
+	}
+	var refused ServerError
+	if _, err := c.Backup(ctx, "other"); !errors.As(err, &refused) {
+		t.Fatalf("refused Backup: %v", err)
+	}
+	if _, err := c.Get(ctx, "silent"); !isTimeout(err) || ctx.Err() != nil {
+		t.Fatalf("Get from a silent server: %v", err)
+	}
+	if n := f.acceptedConns(); n != 1 {
+		t.Fatalf("%d connections, want 1", n)
+	}
+}
+
 // Cancels at random moments and checks that every value read belongs to the key
 // that was asked for.
 func TestRandomCancellationNeverMixesReplies(t *testing.T) {
@@ -488,7 +579,7 @@ func TestPoolLimitAndWait(t *testing.T) {
 	if err := c.Ping(short); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting for a full pool: %v", err)
 	}
-	if f.count("PING") != 0 {
+	if f.count("ECHO") != 0 {
 		t.Fatal("a command ran beyond PoolSize")
 	}
 	close(release)
@@ -508,7 +599,7 @@ func TestStaleConnectionsAfterRestart(t *testing.T) {
 	hold := make(chan struct{})
 	f := startFake(t, func(f *Fake) {
 		f.intercept = func(fc *fakeConn, args []string) bool {
-			if args[0] == "PING" {
+			if args[0] == "ECHO" {
 				<-hold
 			}
 			return false
@@ -521,7 +612,7 @@ func TestStaleConnectionsAfterRestart(t *testing.T) {
 		wg.Add(1)
 		go func() { defer wg.Done(); c.Ping(ctx) }()
 	}
-	eventually(t, "four connections are open", func() bool { return f.count("PING") == 4 })
+	eventually(t, "four connections are open", func() bool { return f.count("ECHO") == 4 })
 	close(hold)
 	wg.Wait()
 
@@ -561,6 +652,7 @@ func TestRetriesOnlyWhenSafe(t *testing.T) {
 		"INCRBY":  {func(ctx context.Context, c *Client) error { _, err := c.Incr(ctx, "k"); return err }, 1},
 		"PUBLISH": {func(ctx context.Context, c *Client) error { _, err := c.Publish(ctx, "k", two); return err }, 1},
 		"DEL":     {func(ctx context.Context, c *Client) error { _, err := c.Del(ctx, "k"); return err }, 1},
+		"BACKUP":  {func(ctx context.Context, c *Client) error { _, err := c.Backup(ctx, "k"); return err }, 1},
 		"reads pipeline": {func(ctx context.Context, c *Client) error {
 			p := c.Pipeline()
 			p.Get("a")

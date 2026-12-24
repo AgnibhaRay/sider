@@ -1,12 +1,34 @@
 # SIDER_AUTH_TOKEN=$(openssl rand -hex 32) docker compose up -d
 #
-# Coming from an image of Sider 2.1 or earlier: see the top of the Dockerfile.
+# Coming from the docker-compose.yml in the README of Sider 2.1: its log was
+# inside the container, and "docker compose up" would delete it. Keep the old
+# file until the copy is made:
+#
+#   docker compose stop
+#   mkdir -p old/tables
+#   docker compose cp sider:/root/data/. old/tables/
+#   docker compose cp sider:/root/sider.wal old/sider.wal
+#   chmod -R a+rX old
+#
+# Then replace the file with this one, set SIDER_AUTH_TOKEN, and run
+#
+#   docker compose build
+#   docker compose run --rm --user 0 --cap-add CHOWN --cap-add DAC_OVERRIDE \
+#     -v "$PWD/old:/old:ro" --entrypoint sh sider \
+#     -c 'cp -r /old/. /data/ && chown -R 10001:10001 /data'
+#   docker compose up -d
+#
+# Without the copy the server does not start: the volume belongs to root, and
+# holds the old tables in a place where it does not expect them. When satisfied,
+# delete old/ and, in the volume, /data/sstable_*.db.
 services:
   sider:
     build: .
     image: sider:latest
     environment:
       SIDER_AUTH_TOKEN: ${SIDER_AUTH_TOKEN:?set SIDER_AUTH_TOKEN to a long random string}
+      # Enables BACKUP and POST /api/backup. Copy the results to another machine.
+      # SIDER_BACKUP_DIR: /backups
     ports:
       # Reachable from this machine only. Traffic is not encrypted, so to serve
       # others enable TLS or use a private network.
@@ -14,6 +36,7 @@ services:
       - "127.0.0.1:4001:4001" # HTTP: /health, /ready, /metrics, /api
     volumes:
       - sider-data:/data
+      # - sider-backups:/backups
     restart: unless-stopped
     stop_grace_period: 30s
     cap_drop: [ALL]
@@ -21,3 +44,4 @@ services:
 
 volumes:
   sider-data:
+  # sider-backups:

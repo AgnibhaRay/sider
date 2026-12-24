@@ -19,7 +19,7 @@ func connect(addr, token string, tlsConfig *tls.Config) (*client.Client, error) 
 }
 ```
 
-`New` does not connect, so the application starts even when Sider is down. A `Client` is a pool (`PoolSize`, default 10) and is safe for concurrent use. Each subscription uses one more connection.
+`New` does not connect, so the application starts even when Sider is down. `Ping` checks that the server answers and accepts the token. A `Client` is a pool (`PoolSize`, default 10) and is safe for concurrent use. Each subscription uses one more connection.
 
 ```go
 // title shows the pattern for every read: ErrNil is a miss, any other error means
@@ -43,15 +43,17 @@ func title(ctx context.Context, kv *client.Client, id string, fromPostgres func(
 }
 ```
 
-Also available: `Del`, `Exists`, `Incr`, `IncrBy`, `Expire`, `Persist`, `TTL`, `MGet`, `MSet`, `GetJSON`, `SetJSON`, `ClearPrefix`, `Publish`, `Ping`, and `for key, err := range kv.Scan(ctx, "prefix:")`. `Set` reports whether it wrote, which matters with `NX`, `XX` and `IfEqual`.
+The first call on a new connection needs about four round trips for TCP, TLS and `AUTH`, later ones need one. If the timeout is too short for that, the call fails, but the connection is still completed and the next call uses it. Allow at least two round trips.
+
+Also available: `Backup`, `Del`, `Exists`, `Incr`, `IncrBy`, `Expire`, `Persist`, `TTL`, `MGet`, `MSet`, `GetJSON`, `SetJSON`, `ClearPrefix`, `Publish`, `Ping`, and `for key, err := range kv.Scan(ctx, "prefix:")`. `Set` reports whether it wrote, which matters with `NX`, `XX` and `IfEqual`.
 
 ### Errors, timeouts and retries
 
 * `ErrNil`: the key does not exist. `ServerError`: the server refused the command. `ErrProtocol`: the reply made no sense. `ErrClosed`: the client was closed. A cancelled or expired context gives `context.Canceled` or `context.DeadlineExceeded` (test with `errors.Is`). Anything else is a network failure.
-* `ReadTimeout` (default 5s) limits silence, not total time. Only the context limits a whole call, so always set one.
-* After a network failure a command is retried (`MaxRetries`, default 2) if none of it was sent, or if repeating it changes neither the state nor the reply: reads, plain `Set`, `MSet`, `Expire`, `Extend`. `Incr`, `Del`, `Publish`, conditional `Set` and `ClearPrefix` are not repeated once sent; after an error they may or may not have happened. Timeouts are never retried.
+* `ReadTimeout` (default 5s) limits silence, not total time. Only the context limits a whole call, so always set one. `Backup` and `ClearPrefix` ignore `ReadTimeout`, because the server may work for a long time before it answers.
+* After a network failure a command is retried (`MaxRetries`, default 2) if none of it was sent, or if repeating it changes neither the state nor the reply: reads, plain `Set`, `MSet`, `Expire`, `Extend`. `Incr`, `Del`, `Publish`, `Backup`, conditional `Set` and `ClearPrefix` are not repeated once sent; after an error they may or may not have happened. Timeouts are never retried.
 * A connection that saw an error or a cancellation is closed, never reused.
-* `MSet` is atomic and syncs to disk once, however many keys it has. `Pipeline` saves round trips but is not a transaction, and the server syncs its writes one after another, a few milliseconds each on a laptop: use `MSet` for bulk writes, and allow for the time in the context.
+* `MSet` is atomic and syncs to disk once, however many keys it has. The server refuses more than 64 MiB or 524,287 pairs in one call, so load large amounts in batches of a few thousand keys. `Pipeline` saves round trips but is not a transaction, and the server syncs its writes one after another, a few milliseconds each on a laptop: use `MSet` for bulk writes, and allow for the time in the context.
 
 ## Cache-aside with JSON
 
@@ -112,9 +114,13 @@ The version number in the key is what keeps old data out. With a fixed key and a
 
 If `Changed` cannot reach Sider, readers may see the old snapshot until its TTL ends, so the TTL is the limit on staleness. Keep it short.
 
-Two things to change in sutr-os first:
+Three things to change in sutr-os first:
 
-* `buildLiveOrchestrationSnapshot` ignores errors from `ListAgentSessions`, `ListToolExecutions` and `GetDailyUsage`. Caching such a result would show every viewer an empty list. Return the error instead.
+* All three builders ignore errors. Caching such a result would show every viewer an empty list, or an empty approval queue. Return the error instead:
+  * `buildLiveOrchestrationSnapshot`: `ListAgentSessions`, `ListToolExecutions`, `GetDailyUsage`
+  * `buildFleetSnapshot`: `ListEscalations`, `GetDailyUsage`
+  * `buildSessionBundle`: `ListToolExecutions`, `ListChildAgentSessions`, `ListEscalationsByWorkflow`, `GetDailyUsage`
+* `streamAgentSessionEvents` also sends live workflow state (status, turn, `waiting_on`), which `buildSessionBundle` gets from Temporal with `QueryWorkflow`. That state changes without a commit, so nobody calls `Changed` for it. Leave this handler polling, or cache only the rows and keep querying Temporal on every tick.
 * Check that the caller may see the tenant before reading the cache. Row-level security does not protect what is in Sider.
 
 ## Pub/sub feeding an SSE handler
@@ -197,7 +203,7 @@ func (h *liveHub) Watch(tenant string) (changed <-chan struct{}, stop func()) {
 }
 ```
 
-The handler then queries only when something changed, polls while the hub is down, and checks Postgres every 15 seconds in case a writer could not notify:
+The handler then queries only when something changed, and never more often than today. It polls while the hub is down, and checks Postgres every 15 seconds in case a writer could not notify:
 
 ```go
 type Server struct {
@@ -241,23 +247,33 @@ func (s *Server) streamLive(w http.ResponseWriter, r *http.Request) {
 	defer poll.Stop()
 	safety := time.NewTicker(s.safetyEvery)
 	defer safety.Stop()
+	loaded := time.Now()
+	dirty := false // something changed that the viewer has not been sent
 	for {
-		var err error
+		load := s.cache.Snapshot
 		select {
 		case <-r.Context().Done():
 			return
 		case <-changed:
-			err = send(s.cache.Snapshot)
+			dirty = true
+			if time.Since(loaded) < s.pollEvery {
+				continue // the next tick sends it, along with whatever follows
+			}
 		case <-poll.C:
-			if s.hub.live.Load() {
+			if !s.hub.live.Load() {
+				load = s.cache.load // Sider is down: today's behaviour
+			} else if !dirty {
 				continue
 			}
-			err = send(s.cache.load) // Sider is down: today's behaviour
 		case <-safety.C: // catches a writer that could not notify
-			err = send(s.cache.load)
+			load = s.cache.load
 			fmt.Fprint(w, ": heartbeat\n\n")
 			http.NewResponseController(w).Flush()
 		}
+		err := send(load)
+		dirty = err != nil // if it failed, the next tick tries again
+		loaded = time.Now()
+		poll.Reset(s.pollEvery)
 		if err != nil && r.Context().Err() == nil {
 			slog.Warn("live snapshot failed", "tenant", tenant, "err", err)
 		}
@@ -267,7 +283,7 @@ func (s *Server) streamLive(w http.ResponseWriter, r *http.Request) {
 
 Call `Changed` after every commit that affects the stream, in the API and in the Temporal workers. In a workflow, call it from an activity, not from workflow code.
 
-When a change arrives, viewers wake together, and those that find the new version not cached yet each load it. That is at most one load per viewer per change, compared with one per second now.
+This saves queries while nothing changes. A viewer of a quiet tenant costs one load every 15 seconds and sees a change at once. A tenant that changes all the time costs at most one load per viewer per `pollEvery`, the same as polling: viewers that wake together all find the new version missing. To share those loads within a process, put the call to `load` in `Snapshot` inside a `singleflight.Group` (`golang.org/x/sync`, which sutr-os already uses). Use `key`, which contains the version, as its key, and a context that does not end when the first viewer leaves.
 
 ## Leases
 

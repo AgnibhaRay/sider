@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -154,6 +155,47 @@ func TestDataSurvivesRestart(t *testing.T) {
 	)
 }
 
+func TestBackupAndRestore(t *testing.T) {
+	dir, backups, restored := t.TempDir(), filepath.Join(t.TempDir(), "backups"), t.TempDir()
+	server, stop := startInstance(t, append(dirArgs(dir), "--backup-dir", backups)...)
+	ask := server.session(t)
+	expect(t, ask, "PUT k before", "OK", "PUTEX brief 1000 x", "OK")
+	resp, err := http.Post("http://"+server.web+"/api/backup", "application/json", strings.NewReader(`{"name":"one"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != `{"name":"one"}`+"\n" {
+		t.Fatalf("backup: %d %s", resp.StatusCode, body)
+	}
+	expect(t, ask, "PUT k after", "OK")
+
+	// The WAL of the restored server is somewhere else, and new.
+	if err := os.CopyFS(filepath.Join(restored, "tables"), os.DirFS(filepath.Join(backups, "one"))); err != nil {
+		t.Fatal(err)
+	}
+	args := append(dirArgs(restored), "--data-dir", filepath.Join(restored, "tables"), "--wal-file", filepath.Join(restored, "log", "other.wal"))
+	for range 2 {
+		copied, stop := startInstance(t, args...)
+		expect(t, copied.session(t), "GET k", "before", "GET brief", "x")
+		stop()
+		copied.wait()
+	}
+	expect(t, ask, "GET k", "after")
+	stop()
+	server.wait()
+
+	// A log that belongs to other data is refused, not mixed in.
+	var stderr bytes.Buffer
+	stray := append(dirArgs(dir), "--data-dir", filepath.Join(backups, "one"))
+	ctx, cancel := context.WithTimeout(context.Background(), testTimeout)
+	defer cancel()
+	if code := run(ctx, stray, noEnv, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "log of another database") {
+		t.Errorf("restore over an old log: exit code %d, output %s", code, &stderr)
+	}
+}
+
 func TestTokenProtectsBothPorts(t *testing.T) {
 	dir := t.TempDir()
 	tokenFile := filepath.Join(dir, "token")
@@ -227,6 +269,44 @@ func TestSignalStopsTheProcessCleanly(t *testing.T) {
 	}
 }
 
+// Clients that take every file descriptor would keep the engine from starting a
+// new log, and then no write would succeed.
+func TestIdleClientsLeaveFilesForTheEngine(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no ulimit")
+	}
+	args := append([]string{"-c", `ulimit -n 200 && exec "$0" "$@"`, os.Args[0]}, dirArgs(t.TempDir())...)
+	cmd := exec.Command("sh", append(args, "--memtable-bytes", "20000", "--auth-token", "tok")...)
+	cmd.Env = append(os.Environ(), "SIDER_TEST_RUN_MAIN=1")
+	log := &logBuffer{ready: make(chan [2]string, 1)}
+	cmd.Stderr = log
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	wait := sync.OnceValue(func() int { cmd.Wait(); return cmd.ProcessState.ExitCode() })
+	t.Cleanup(func() { cmd.Process.Kill(); wait() })
+	server := awaitReady(t, log, wait)
+	ask := server.session(t)
+	expect(t, ask, "AUTH tok", "OK")
+	for _, addr := range []string{server.tcp, server.web} {
+		for range 150 {
+			conn, err := net.Dial("tcp", addr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+		}
+	}
+	for i := range 200 { // enough for many flushes
+		if got := ask("PUT k" + strconv.Itoa(i) + " " + strings.Repeat("x", 2000)); got != "OK" {
+			t.Fatalf("write %d: %s\n%s", i, got, log)
+		}
+	}
+	if !strings.Contains(log.String(), "lowered --max-clients") {
+		t.Errorf("no warning:\n%s", log)
+	}
+}
+
 func TestStartupFailures(t *testing.T) {
 	dir := t.TempDir()
 	server, _ := startInstance(t, dirArgs(dir)...)
@@ -244,6 +324,7 @@ func TestStartupFailures(t *testing.T) {
 		{"data dir is a file", fresh("--data-dir", blocked), 1, "cannot open the database in " + blocked},
 		{"port taken", fresh("--port", server.tcp), 1, "cannot listen for clients (--port)"},
 		{"HTTP port taken", fresh("--http-port", server.web), 1, "cannot listen for HTTP (--http-port)"},
+		{"backup dir in the data dir", fresh("--data-dir", filepath.Join(dir, "x"), "--backup-dir", filepath.Join(dir, "x", "b")), 1, "--backup-dir): "},
 		{"bad flag", []string{"--nope"}, 2, "nope"},
 		{"bad value", []string{"--sync", "sometimes"}, 2, "not always, interval or never"},
 	} {
@@ -338,10 +419,10 @@ func TestFlagsAndEnvironment(t *testing.T) {
 			}},
 		{name: "HTTP disabled", args: []string{"--http-port", ""}, check: func(c config) bool { return c.httpPort == "" }},
 		{name: "HTTP disabled by the environment", env: map[string]string{"SIDER_HTTP_PORT": ""}, check: func(c config) bool { return c.httpPort == "" }},
-		{name: "environment", env: map[string]string{"SIDER_PORT": ":7000", "SIDER_MAX_CLIENTS": "5", "SIDER_IDLE_TIMEOUT": "2m", "SIDER_SYNC": "interval", "SIDER_SYNC_INTERVAL": "1s", "SIDER_AUTH_TOKEN": "e", "SIDER_MEMTABLE_BYTES": "1024", "SIDER_LOG_FORMAT": "json", "SIDER_CORS_ORIGINS": "https://a, https://b/"},
+		{name: "environment", env: map[string]string{"SIDER_PORT": ":7000", "SIDER_MAX_CLIENTS": "5", "SIDER_IDLE_TIMEOUT": "2m", "SIDER_SYNC": "interval", "SIDER_SYNC_INTERVAL": "1s", "SIDER_AUTH_TOKEN": "e", "SIDER_BACKUP_DIR": "/b/", "SIDER_MEMTABLE_BYTES": "1024", "SIDER_LOG_FORMAT": "json", "SIDER_CORS_ORIGINS": "https://a, https://b/"},
 			check: func(c config) bool {
 				return c.port == ":7000" && c.maxClients == 5 && c.idleTimeout == 2*time.Minute && c.syncMode == engine.SyncInterval &&
-					c.syncInterval == time.Second && c.authToken == "e" && c.memtableBytes == 1024 && c.logFormat == "json" &&
+					c.syncInterval == time.Second && c.authToken == "e" && filepath.ToSlash(c.backupDir) == "/b" && c.memtableBytes == 1024 && c.logFormat == "json" &&
 					reflect.DeepEqual(splitList(c.corsOrigins), []string{"https://a", "https://b"})
 			}},
 		{name: "flag wins", args: []string{"--port", "1", "--sync=never"}, env: map[string]string{"SIDER_PORT": "2", "SIDER_SYNC": "always"},

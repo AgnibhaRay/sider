@@ -210,23 +210,33 @@ func (s *Server) streamLive(w http.ResponseWriter, r *http.Request) {
 	defer poll.Stop()
 	safety := time.NewTicker(s.safetyEvery)
 	defer safety.Stop()
+	loaded := time.Now()
+	dirty := false // something changed that the viewer has not been sent
 	for {
-		var err error
+		load := s.cache.Snapshot
 		select {
 		case <-r.Context().Done():
 			return
 		case <-changed:
-			err = send(s.cache.Snapshot)
+			dirty = true
+			if time.Since(loaded) < s.pollEvery {
+				continue // the next tick sends it, along with whatever follows
+			}
 		case <-poll.C:
-			if s.hub.live.Load() {
+			if !s.hub.live.Load() {
+				load = s.cache.load // Sider is down: today's behaviour
+			} else if !dirty {
 				continue
 			}
-			err = send(s.cache.load) // Sider is down: today's behaviour
 		case <-safety.C: // catches a writer that could not notify
-			err = send(s.cache.load)
+			load = s.cache.load
 			fmt.Fprint(w, ": heartbeat\n\n")
 			http.NewResponseController(w).Flush()
 		}
+		err := send(load)
+		dirty = err != nil // if it failed, the next tick tries again
+		loaded = time.Now()
+		poll.Reset(s.pollEvery)
 		if err != nil && r.Context().Err() == nil {
 			slog.Warn("live snapshot failed", "tenant", tenant, "err", err)
 		}
@@ -277,12 +287,17 @@ type database struct {
 	mu    sync.Mutex
 	rows  []string
 	loads int
+	fail  int // how many of the next loads fail
 }
 
 func (d *database) load(context.Context, string) (Snapshot, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.loads++
+	if d.fail > 0 {
+		d.fail--
+		return Snapshot{}, errors.New("query failed")
+	}
 	return Snapshot{Sessions: append([]string{}, d.rows...)}, nil
 }
 
@@ -437,6 +452,73 @@ func TestGuideStream(t *testing.T) {
 	db.insert("d")
 	srv.cache.Changed(ctx, "acme")
 	expect(4)
+}
+
+// A tenant that changes all the time must not cost more queries than polling
+// does, and one failed query must not leave a viewer behind.
+func TestGuideStreamLoad(t *testing.T) {
+	fake := client.StartFake(t)
+	db := &database{rows: []string{"a"}}
+	kv := guideClient(t, fake.Addr)
+	srv := &Server{
+		cache: &liveCache{kv: kv, load: db.load}, hub: &liveHub{},
+		pollEvery: 200 * time.Millisecond, safetyEvery: time.Hour,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	hubDone := make(chan struct{})
+	go func() { defer close(hubDone); srv.hub.Run(ctx, kv) }()
+	defer func() { cancel(); <-hubDone }()
+	for !srv.hub.live.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /live/{tenant}", srv.streamLive)
+	web := httptest.NewServer(mux)
+	defer web.Close()
+	req, _ := http.NewRequestWithContext(ctx, "GET", web.URL+"/live/acme", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	next := newSSE(resp)
+	waitFor := func(sessions int) {
+		t.Helper()
+		for {
+			snap, err := next()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(snap.Sessions) == sessions {
+				return
+			}
+		}
+	}
+	waitFor(1)
+
+	before, start, commits := db.loadCount(), time.Now(), 0
+	for ; time.Since(start) < 5*srv.pollEvery; commits++ {
+		db.insert("x")
+		srv.cache.Changed(ctx, "acme")
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitFor(1 + commits)
+	if n, most := db.loadCount()-before, int(time.Since(start)/srv.pollEvery)+1; n > most {
+		t.Errorf("%d queries for %d commits; polling would have made %d", n, commits, most)
+	}
+
+	time.Sleep(srv.pollEvery) // the next change is loaded at once, and fails
+	db.mu.Lock()
+	db.fail = 1
+	db.mu.Unlock()
+	db.insert("y")
+	start = time.Now()
+	srv.cache.Changed(ctx, "acme")
+	waitFor(2 + commits)
+	if took := time.Since(start); took > 5*srv.pollEvery {
+		t.Errorf("after a failed query the viewer was behind for %v", took)
+	}
 }
 
 func newSSE(resp *http.Response) func() (Snapshot, error) {

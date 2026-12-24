@@ -72,6 +72,9 @@ func (s *Server) runLine(session *lineSession, cmd, line string) lineResult {
 			return lineResult{reply: "ERR invalid password", status: "ERR AUTH"}
 		}
 		session.authed = true
+		if session.conn != nil {
+			session.conn.authenticated()
+		}
 		return lineResult{reply: "OK", status: "AUTH OK"}
 
 	case "PING":

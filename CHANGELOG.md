@@ -4,6 +4,10 @@
 
 The engine, the server, the drivers and the supervisor were rewritten. Data from 2.1 and earlier is converted on the first start; see "Upgrading" in the README.
 
+### Security
+
+* **Replace the token of any sider-cloud database made with 2.1.** The token and the address of a real one were in the source of the website and of sider-bench, and are still in the Git history. Upgrading does not change tokens. Once upgraded, use `POST /api/databases/{id}/token`.
+
 ### Breaking changes
 
 * **Loopback by default.** The server listens on `127.0.0.1:4000` and `127.0.0.1:4001` instead of all interfaces. Pass `--port :4000` (and `--http-port :4001`) to be reachable from other machines, and set a token.
@@ -14,17 +18,20 @@ The engine, the server, the drivers and the supervisor were rewritten. Data from
 * **Python and Java drivers.** A missing key is `None` or `null`, not the string `"(nil)"`. Errors raise exceptions instead of being returned as text, also when connecting. They default to `localhost` and need a 2.2 server.
 * **Module path.** It is now `github.com/AgnibhaRay/sider/v2` instead of `sider`, and needs Go 1.24. `go build -o sider main.go` works as before.
 * **Line protocol.** Replies are unchanged, except: an empty key is an error; `CLEAR` followed by two spaces is an error instead of deleting everything; a value containing CR or LF, which only RESP can store, is refused by `GET`; `SUBSCRIBE` is refused over HTTP.
+* **Limits before authentication.** With a token set, a TCP client has 30 seconds to authenticate and may send commands of up to 16 KiB until then. `/api/exec` with the token in the body instead of the `Authorization` header is limited to 16 KiB.
+* **`/api/exec`** returns an answer that is not valid UTF-8 as base64, with `"response_encoding": "base64"`. 2.1 replaced the invalid bytes.
 * **`--memtable-limit`** defaults to 0 (off). The in-memory table is flushed by size, `--memtable-bytes`.
-* **Docker.** The container runs as uid 10001 and keeps everything in `/data`. Read the top of the Dockerfile before removing a 2.1 container.
+* **Docker.** The container runs as uid 10001 and keeps everything in `/data`. Follow the steps at the top of docker-compose.yml or the Dockerfile before you remove a 2.1 container or run `docker compose up`, which removes it.
 * **sider-cloud** requires an admin token, listens on loopback, and advertises `localhost` unless `--host`, `--port` and `--tcp-bind` say otherwise.
 
 ### Added
 
 * RESP2 on the same port, so Redis clients work, with conditional writes, counters, `SCAN`, atomic `MSET` and pipelining.
 * A Go client (`client/`) and an embeddable engine (`engine/`) with checkpoints.
+* Online backups: `--backup-dir` enables `BACKUP [name]` and `POST /api/backup`, with metrics for the last success and for failures. The Go client has `Backup`.
 * Checksums on everything stored, crash-safe commits, a disk sync shared between concurrent writes, and compaction that does not block reads or writes.
 * `/ready`, Prometheus `/metrics`, TLS, connection limits, idle timeout, structured logs, and environment variables for every flag.
-* sider-cloud: owners, health checks, restart with backoff, crash-safe registry and deletion.
+* sider-cloud: owners, health checks, restart with backoff, crash-safe registry and deletion, and `POST /api/databases/{id}/token` to replace a token.
 * sider-bench: works against any RESP server and checks every reply.
 
 ### Fixed

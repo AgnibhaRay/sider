@@ -60,7 +60,8 @@ func (s *realServer) start(t *testing.T) {
 	t.Helper()
 	s.cmd = exec.Command(s.bin, "-port", s.addr, "-http-port", "",
 		"-data-dir", filepath.Join(s.dir, "data"), "-wal-file", filepath.Join(s.dir, "sider.wal"),
-		"-auth-token", integrationToken)
+		"-auth-token", integrationToken,
+		"-backup-dir", filepath.Join(s.dir, "backups"))
 	s.cmd.Dir = s.dir
 	s.cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "SIDER_") })
 	s.cmd.Stdout, s.cmd.Stderr = &s.log, &s.log
@@ -281,6 +282,23 @@ func TestIntegration(t *testing.T) {
 		}
 		if err := b.Release(ctx); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("backup", func(t *testing.T) {
+		check(t, "Backup", "mine")(c.Backup(ctx, "mine"))
+		var refused client.ServerError
+		if _, err := c.Backup(ctx, "mine"); !errors.As(err, &refused) {
+			t.Fatalf("second Backup with the same name: %v", err)
+		}
+		name, err := c.Backup(ctx, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []string{"mine", name} {
+			if _, err := os.Stat(filepath.Join(srv.dir, "backups", n, "MANIFEST")); err != nil {
+				t.Error(err)
+			}
 		}
 	})
 

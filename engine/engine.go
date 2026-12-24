@@ -67,6 +67,8 @@ type DB struct {
 	compactFailures uint64
 
 	failed       atomic.Pointer[error] // set once writes have been stopped for good
+	writeErr     atomic.Pointer[error] // set by a failed write until a probe succeeds
+	probeKick    chan struct{}
 	flushKick    chan struct{}
 	compactKick  chan struct{}
 	closing      chan struct{}
@@ -75,10 +77,11 @@ type DB struct {
 	background   sync.WaitGroup
 	stallTimeout time.Duration
 
-	writeBatches, writes, flushes, compactions atomic.Uint64
-	bloomChecks, bloomSkips                    atomic.Uint64
-	recoveredRecords                           uint64
-	recoveryDropped                            int64
+	writeBatches, writes, writeFailures atomic.Uint64
+	flushes, compactions                atomic.Uint64
+	bloomChecks, bloomSkips             atomic.Uint64
+	recoveredRecords                    uint64
+	recoveryDropped                     int64
 }
 
 func (o *Options) setDefaults() error {
@@ -133,6 +136,7 @@ func Open(opts Options) (*DB, error) {
 		changed:      make(chan struct{}),
 		flushKick:    make(chan struct{}, 1),
 		compactKick:  make(chan struct{}, 1),
+		probeKick:    make(chan struct{}, 1),
 		closing:      make(chan struct{}),
 		stallTimeout: stallTimeout,
 	}
@@ -160,7 +164,8 @@ func Open(opts Options) (*DB, error) {
 		return nil, err
 	}
 
-	db.background.Add(2)
+	db.background.Add(3)
+	go db.probeLoop()
 	go db.flushLoop()
 	go db.compactLoop()
 	if opts.Sync == SyncInterval {
@@ -463,7 +468,9 @@ func (db *DB) Compact(ctx context.Context) error {
 	return nil
 }
 
-// Health returns nil, or the error that stopped the engine accepting writes.
+// Health returns nil, or the error because of which writes are being refused.
+// After a failure that can pass, such as a full disk, it takes about a second to
+// notice that writes work again.
 func (db *DB) Health() error {
 	if err := db.failure(); err != nil {
 		return err
@@ -471,6 +478,9 @@ func (db *DB) Health() error {
 	st := db.state.Load()
 	if st == nil {
 		return ErrClosed
+	}
+	if err := db.writeErr.Load(); err != nil {
+		return *err
 	}
 	db.mu.Lock()
 	defer db.mu.Unlock()
@@ -493,6 +503,7 @@ func (db *DB) Stats() Stats {
 		FlushFailures:      db.flushFailures,
 		Compactions:        db.compactions.Load(),
 		CompactionFailures: db.compactFailures,
+		WriteFailures:      db.writeFailures.Load(),
 		BloomChecks:        db.bloomChecks.Load(),
 		BloomSkips:         db.bloomSkips.Load(),
 		RecoveredRecords:   db.recoveredRecords,
@@ -510,6 +521,11 @@ func (db *DB) Stats() Stats {
 		s.MemtableEntries = int(st.mem.keys.Load())
 		s.MemtableBytes = st.mem.bytes.Load()
 		s.ImmutableMemtables = len(st.imm)
+		for _, t := range st.tables.tables {
+			if t.unreadable.Load() {
+				s.UnreadableTables++
+			}
+		}
 	}
 	return s
 }

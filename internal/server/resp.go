@@ -22,7 +22,8 @@ const (
 	maxRequestBytes = 64 << 20
 	argOverhead     = 32
 
-	// What a client may send before authenticating (the values Redis uses).
+	// What a client may send before authenticating (the values Redis uses), with
+	// unauthLine for the whole command.
 	unauthArgs = 10
 	unauthBulk = 16 << 10
 )
@@ -36,12 +37,20 @@ func (e protocolError) Error() string { return "Protocol error: " + string(e) }
 var errRequestTooLarge = protocolError("request too large")
 
 // readCommand reads one RESP array of bulk strings. It returns an empty slice
-// for an empty array, which Redis ignores. The returned slices are freshly
+// for an empty array or line, which Redis ignores. The returned slices are freshly
 // allocated and may be retained.
 func readCommand(r *bufio.Reader, lim respLimits) ([][]byte, error) {
 	marker, err := r.ReadByte()
 	if err != nil {
 		return nil, err
+	}
+	if marker == '\r' {
+		if next, err := r.Peek(1); err == nil && next[0] == '\n' {
+			marker, _ = r.ReadByte()
+		}
+	}
+	if marker == '\n' {
+		return nil, nil // redis-cli --pipe sends an empty line
 	}
 	if marker != '*' {
 		return nil, protocolError(fmt.Sprintf("expected '*', got '%s'", printable(marker)))

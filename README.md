@@ -14,7 +14,7 @@ What it promises, by default (`--sync always`):
 * A write that fails is reported as an error, and no write is ever half applied. `MSET` and multi-key `DEL` are atomic.
 * `INCR`, `SET` with `NX`, `XX` or `IFEQ`, `DELIFEQ` and `EXPIRE` are atomic read-modify-write operations.
 * Every stored byte is checksummed. Damage is reported as an error, never returned as a value or as a missing key.
-* If the log cannot be synced, the server stops accepting writes and says so, on `/ready` too, until it is restarted.
+* If the log cannot be synced, the server stops accepting writes and says so, on `/ready` too, until it is restarted. If the disk is full, writes fail until there is space again.
 
 What it does not do:
 
@@ -22,9 +22,9 @@ What it does not do:
 * **Strings only.** No lists, hashes, sets, streams, scripts or `MULTI`. One database.
 * **Pub/sub is at most once and in memory.** A message reaches the subscribers connected at that moment. A subscriber that disconnects or falls too far behind misses messages.
 * **No eviction.** There is no memory or disk limit after which old keys are dropped. Expired keys disappear at once for readers; compaction reclaims their space later.
-* **Memory grows with the data.** The block index and Bloom filters of every table stay in memory, plus up to five in-memory tables of `--memtable-bytes`. Values stay on disk.
+* **Memory grows with the data.** The block index and Bloom filters of every table stay in memory, plus up to five in-memory tables of `--memtable-bytes`, plus the requests and replies in transit. Values stay on disk. See [Memory](#memory).
 * `DBSIZE` and `KEYS` read all keys. Compaction can temporarily need as much free disk space as the data takes.
-* Backups need the server stopped, or a filesystem snapshot ([below](#backup)).
+* **Backups are full copies, made on request** ([below](#backup-and-restore)). Nothing schedules them, deletes old ones or copies them to another machine, and there is no recovery to a point between two backups.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) states the guarantees precisely and describes the file formats.
 
@@ -63,6 +63,8 @@ import redis  # pip install redis
 db = redis.Redis(port=4000, password="...", protocol=2)
 db.set("greeting", "hello", ex=60)
 ```
+
+A pipeline can have any number of commands, but no more than 64 MiB of replies should be waiting while the client is still sending; split it if there can be more. Most clients send all of it before they read, and would block.
 
 Newer clients ask for RESP3, which Sider refuses. redis-cli, redis-py, go-redis and ioredis then use RESP2 by themselves. node-redis 6 does not: pass `RESP: 2` to `createClient`.
 
@@ -129,7 +131,7 @@ The port serves both protocols and tells them apart by the first byte.
 | Expiry | `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `PERSIST` `TTL` `PTTL` |
 | Pub/sub | `SUBSCRIBE` `UNSUBSCRIBE` `PUBLISH` |
 | Connection | `AUTH` `HELLO` `PING` `ECHO` `QUIT` `SELECT 0` `CLIENT` `COMMAND` `INFO` |
-| Sider's own | `CLEAR prefix` (delete every key with the prefix; `CLEAR ""` deletes all) `COMPACT` |
+| Sider's own | `CLEAR prefix` (delete every key with the prefix; `CLEAR ""` deletes all) `COMPACT` `BACKUP [name]` |
 
 **Line protocol**, for `nc` and existing v2.1 clients. One command per line; the last argument may contain spaces but nothing can contain a newline, so never build a line from untrusted text.
 
@@ -154,7 +156,8 @@ Failures are answered with `ERR ...`.
 | `GET /health`, `GET /ready` | Process is up; engine accepts writes. No token needed. |
 | `GET /metrics` | Prometheus |
 | `GET /api/stats`, `GET /api/keys?q=&limit=&cursor=` | JSON |
-| `POST /api/exec` | `{"command": "GET key"}`, a line-protocol command; the answer is in `response` |
+| `POST /api/exec` | `{"command": "GET key"}`, a line-protocol command; the answer is in `response`, as base64 with `"response_encoding": "base64"` if it is not valid UTF-8 |
+| `POST /api/backup` | [Make a backup](#backup-and-restore); optional body `{"name": "nightly"}` |
 | `GET /api/events` (also `/api/monitor`), `GET /ws/monitor` | Executed commands as they happen, without values |
 
 ## Configuration
@@ -167,14 +170,15 @@ Each flag can also be set as an environment variable; the flag wins.
 | `--http-port` | `SIDER_HTTP_PORT` | `127.0.0.1:4001` | Empty disables HTTP |
 | `--data-dir` | `SIDER_DATA_DIR` | `data` | Tables |
 | `--wal-file` | `SIDER_WAL_FILE` | `sider.wal` | Log; files are named `<path>.<number>` |
+| `--backup-dir` | `SIDER_BACKUP_DIR` | | Where backups go. Empty disables them. Not inside the data directory, not shared with another server |
 | `--auth-token` | `SIDER_AUTH_TOKEN` | | As a flag it shows in process listings |
 | `--auth-token-file` | `SIDER_AUTH_TOKEN_FILE` | | File containing the token |
 | `--sync` | `SIDER_SYNC` | `always` | `interval`: a power loss can lose about the last `--sync-interval`. `never`: up to the operating system. Neither loses anything when only the process dies. |
 | `--sync-interval` | `SIDER_SYNC_INTERVAL` | `100ms` | |
 | `--memtable-bytes` | `SIDER_MEMTABLE_BYTES` | `8388608` | Flush the in-memory table at this size |
 | `--memtable-limit` | `SIDER_MEMTABLE_LIMIT` | `0` | Also flush at this many keys; 0 is off |
-| `--max-clients` | `SIDER_MAX_CLIENTS` | `10000` | Per port |
-| `--idle-timeout` | `SIDER_IDLE_TIMEOUT` | `0` | Disconnect idle clients, except subscribers; 0 is never |
+| `--max-clients` | `SIDER_MAX_CLIENTS` | `10000` | Per port. Lowered, with a warning, if the limit on open files (`ulimit -n`) is too small for it |
+| `--idle-timeout` | `SIDER_IDLE_TIMEOUT` | `0` | Disconnect idle clients, except subscribers; 0 is never. With a token set, a client always has 30 seconds to authenticate |
 | `--tls-cert`, `--tls-key` | `SIDER_TLS_CERT`, `SIDER_TLS_KEY` | | PEM files; enables TLS on both ports |
 | `--cors-origins` | `SIDER_CORS_ORIGINS` | | Browser origins that may use the HTTP API |
 | `--name` | `SIDER_NAME` | `sider-primary` | Shown in stats |
@@ -184,24 +188,65 @@ Keys may be up to 64 KiB and values up to 16 MiB.
 
 ## Operations
 
-### Backup
+### Backup and restore
 
-The server has no online backup command. Either stop it and copy `--data-dir` together with every `--wal-file.*` file, or take a snapshot of the filesystem that holds both at one instant. To restore, put both back and start the server. Copying the files of a running server does not give a usable backup.
+Start the server with `--backup-dir`, then ask for a backup over either port while it runs. The reply is the name, sent once the backup is complete and on disk:
 
-A program that embeds the engine can call `db.Checkpoint(ctx, dir)` at any time. The result is a complete database in `dir`.
+```console
+$ ./sider --backup-dir backups --auth-token-file token &
+$ redis-cli -p 4000 -a "$(cat token)" --no-auth-warning BACKUP nightly
+"nightly"
+$ curl -X POST -H "Authorization: Bearer $(cat token)" http://127.0.0.1:4001/api/backup
+{"name":"20261224T150405Z-3f9a1c2e"}
+```
+
+A backup is a directory, `backups/nightly`, that holds the whole database at one moment, including every write acknowledged before you asked. Other clients are not held up. Names consist of letters, digits, dots, dashes and underscores; an existing name is refused.
+
+**Copy it to another machine.** If `--backup-dir` is on the same filesystem as the data, the backup consists of hard links: it is quick and takes little space, but it is the same bytes on the same disk, and is lost or damaged with them. It protects against mistakes, not against losing the disk.
+
+```bash
+rsync -a backups/nightly/ backup-host:/srv/sider/nightly/
+rm -r backups/nightly      # old backups keep space in use that compaction would have freed
+```
+
+On another filesystem the server makes a full copy, which takes longer: give the client a generous timeout. If the client gives up, the server finishes the backup anyway.
+
+To restore, stop the server and start one on a **copy** of the backup. Neither the new directory nor the new `--wal-file` may exist yet:
+
+```bash
+cp -R /srv/sider/nightly restored
+./sider --data-dir restored --wal-file restored.wal
+```
+
+A backup needs no log. The server refuses to start if `--wal-file` points to the log of another database, so an old log is never mixed in, and trying a restore next to the running server cannot harm it. If the restored copy is to take the place of the original, with the same `--wal-file`, first move the old `sider.wal.*` files away together with the old data directory. Do not point `--data-dir` at the backup itself, because the server would change it. Try a restore before you need one.
+
+A program that embeds the engine can call `db.Checkpoint(ctx, dir)`, which makes the same thing. Copying the data directory of a running server by hand does not give a usable backup.
 
 ### Monitoring
 
 Scrape `/metrics` and alert on:
 
-* `sider_read_only` = 1, or `/ready` failing: writes are being refused. Fix the disk, then restart.
-* `sider_flush_failures_total` or `sider_compaction_failures_total` rising: usually a full disk.
+* `sider_read_only` = 1, or `/ready` failing: writes are being refused. `sider_write_failures_total` counts them. `/ready` says why:
+  * `storage write failed`: usually the disk is full. Add space; the server continues by itself within seconds. Deleting keys does not help, because `DEL` and `CLEAR` have to be written too and are refused as well.
+  * `database is read-only after a storage failure`: the log could not be synced. Fix the disk, then restart.
+* `sider_flush_failures_total` or `sider_compaction_failures_total` rising: also usually a full disk.
+* `sider_unreadable_tables` > 0: a table is damaged. Reads of the keys in the damaged part fail and the rest works, but the space of old versions in this table and older ones is no longer reclaimed. Check the disk, and restore a backup that you had copied to another one: a backup on the same disk shares the damaged file.
 * `sider_recovery_dropped_bytes` > 0 after a start: the log had a damaged tail. It was set aside in a `*.corrupt-*` file. After a power loss this is normal for writes that were never acknowledged.
+* `sider_backup_failures_total` rising, or no recent backup: `time() - max_over_time(sider_backup_last_success_timestamp_seconds[2d]) > 86400`. The gauge starts at 0 when the server does. Both exist only with `--backup-dir`.
 * `sider_pubsub_slow_subscribers_dropped_total` rising: subscribers cannot keep up.
+* `sider_stuck_clients_dropped_total` rising: clients send without reading the replies. Usually the pipelines are too large.
+
+### Memory
+
+As a rule of thumb the process needs (5 x `--memtable-bytes` + clients writing or reading at once x value size) x 2, plus about 1.5 bytes per key and 10 MB per GB of data for filters and indexes. The factor 2 is for the garbage collector. With the defaults and small values that is about 80 MB; with 50 clients writing 1 MB values, about 180 MB. A client that pipelines without reading can hold another 64 MiB of replies.
+
+**Give a container at least twice that.** Its limit also counts file data that the kernel has yet to write to disk, and the kernel kills the server if both do not fit. With those 50 clients writing without pause, 512 MB was enough in every test and 256 MB was not. Setting `GOMEMLIMIT` did not prevent the kills, because it only covers the process.
+
+If strangers can reach the ports, also lower `--max-clients`: a connection can cost up to about 130 KiB before it has authenticated.
 
 ### Upgrading from 2.1
 
-Back up, stop the old server, and start the new one with the same `--data-dir` and `--wal-file`. The first start converts the files and then moves the originals to `<data-dir>/legacy-backup`, which you can delete once satisfied. This needs free space for a second copy, and 2.1 cannot read the result.
+Back up, stop the old server, and start the new one with the same `--data-dir` and `--wal-file`. The first start converts the files and then moves the originals to `<data-dir>/legacy-backup`, which you can delete once satisfied. This needs free space for a second copy, and 2.1 cannot read the result. If the paths are wrong, so that the new server would start empty next to the old tables, it refuses to start.
 
 Before that, read the breaking changes in [CHANGELOG.md](CHANGELOG.md). The most likely to matter: the server now listens on loopback only unless `--port` says otherwise, and HTTP now requires the token.
 
@@ -211,11 +256,11 @@ Before that, read the breaking changes in [CHANGELOG.md](CHANGELOG.md). The most
 SIDER_AUTH_TOKEN=$(openssl rand -hex 32) docker compose up -d
 ```
 
-[docker-compose.yml](docker-compose.yml) refuses to start without a token and publishes the ports on loopback. Data is in the volume `/data`; a bind-mounted directory must be writable by uid 10001. Coming from a 2.1 image, read the top of the [Dockerfile](Dockerfile) **before removing the old container**: its log was not in the mounted directory.
+[docker-compose.yml](docker-compose.yml) refuses to start without a token and publishes the ports on loopback. Data is in the volume `/data`; a bind-mounted directory must be writable by uid 10001. For backups, mount a volume at `/backups` and set `SIDER_BACKUP_DIR=/backups`; docker-compose.yml has the lines to uncomment. A volume counts as another filesystem, so these are full copies, but usually still on the same disk. Coming from a 2.1 image, follow the steps at the top of [docker-compose.yml](docker-compose.yml) or the [Dockerfile](Dockerfile) first. **Do not run `docker compose up` before that:** it removes the old container, and the log of 2.1 was inside it.
 
 ### Many databases on one machine
 
-`cmd/sider-cloud` runs one server process per database, restarts them if they crash, and offers an HTTP API to create, inspect and delete them. It listens on loopback and requires an admin token (`--admin-token-file` or `SIDER_CLOUD_ADMIN_TOKEN`; otherwise it generates one). Run it with `--help` for the flags.
+`cmd/sider-cloud` runs one server process per database, restarts them if they crash, and offers an HTTP API to create, inspect and delete them. `POST /api/databases/{id}/token` replaces a database's token: it restarts the database and answers with the new token once the old one no longer works. It does not make backups. It listens on loopback and requires an admin token (`--admin-token-file` or `SIDER_CLOUD_ADMIN_TOKEN`; otherwise it generates one). Run it with `--help` for the flags.
 
 ## Performance
 

@@ -96,7 +96,7 @@ func (p *Pipeline) Exec(ctx context.Context) error {
 	err := q.err
 	var first error
 	if err == nil {
-		err = q.c.exec(ctx, q.buf, len(q.set), q.repeatable, func(i int, r reply) error {
+		err = q.c.exec(ctx, q.buf, len(q.set), q.repeatable, q.c.opts.ReadTimeout, func(i int, r reply) error {
 			if i == 0 {
 				first = nil // this may be a retry
 			}

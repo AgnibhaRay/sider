@@ -63,17 +63,20 @@ type Supervisor struct {
 	closed    bool
 }
 
-// instance is one database. deleting, status and lastError are guarded by
-// Supervisor.mu; rec never changes, and its Deleting is only used on disk.
+// instance is one database. token, deleting, status and lastError are guarded by
+// Supervisor.mu; rec never changes, and its Token and Deleting are only used on
+// disk.
 type instance struct {
 	rec       record
+	token     string
 	deleting  bool
 	status    string
 	lastError string
 
 	stopOnce  sync.Once
-	stop      chan struct{} // closed to ask the process to end for good
-	done      chan struct{} // closed once it has, and will not be started again
+	stop      chan struct{}      // closed to ask the process to end for good
+	restart   chan chan struct{} // what is sent is closed when the old process is gone
+	done      chan struct{}      // closed once it has, and will not be started again
 	readyOnce sync.Once
 	ready     chan struct{} // closed when first healthy
 	failed    chan error    // receives the first unexpected exit
@@ -83,9 +86,11 @@ type instance struct {
 func newInstance(rec record) *instance {
 	return &instance{
 		rec:      rec,
+		token:    rec.Token,
 		deleting: rec.Deleting,
 		status:   statusStarting,
 		stop:     make(chan struct{}),
+		restart:  make(chan chan struct{}),
 		done:     make(chan struct{}),
 		ready:    make(chan struct{}),
 		failed:   make(chan error, 1),
@@ -124,11 +129,11 @@ func (s *Supervisor) viewLocked(i *instance) Database {
 		Region:        i.rec.Region,
 		TCPPort:       i.rec.TCPPort,
 		HTTPPort:      i.rec.HTTPPort,
-		Token:         i.rec.Token,
+		Token:         i.token,
 		Status:        status,
 		LastError:     i.lastError,
 		CreatedAt:     i.rec.CreatedAt,
-		ConnectionURI: "sider://default:" + i.rec.Token + "@" + net.JoinHostPort(s.cfg.publicHost, strconv.Itoa(i.rec.TCPPort)),
+		ConnectionURI: "sider://default:" + i.token + "@" + net.JoinHostPort(s.cfg.publicHost, strconv.Itoa(i.rec.TCPPort)),
 		HTTPEndpoint:  "http://" + i.rec.httpAddr(),
 	}
 }
@@ -198,7 +203,7 @@ func (s *Supervisor) saveLocked() error {
 	records := make(map[string]record, len(s.databases))
 	for id, inst := range s.databases {
 		rec := inst.rec
-		rec.Deleting = inst.deleting
+		rec.Token, rec.Deleting = inst.token, inst.deleting
 		records[id] = rec
 	}
 	if err := saveRegistry(s.cfg.registryPath, records); err != nil {
@@ -212,6 +217,8 @@ func randomHex(n int) string {
 	rand.Read(b) // never fails; the runtime aborts instead
 	return hex.EncodeToString(b)
 }
+
+func newToken() string { return "sdr_live_" + randomHex(16) }
 
 var namePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`)
 
@@ -300,7 +307,7 @@ func (s *Supervisor) register(name, region, owner string) (*instance, error) {
 		Region:    region,
 		TCPPort:   tcpPort,
 		HTTPPort:  httpPort,
-		Token:     "sdr_live_" + randomHex(16),
+		Token:     newToken(),
 		DataDir:   filepath.Join(dir, "data"),
 		WALPath:   filepath.Join(dir, "sider.wal"),
 		CreatedAt: time.Now().UTC(),
@@ -363,6 +370,40 @@ func (s *Supervisor) Get(id string, sc scope) (Database, error) {
 	if inst == nil || !sc.allows(inst.rec) {
 		return Database{}, errNotFound
 	}
+	return s.viewLocked(inst), nil
+}
+
+// RotateToken gives a database a new token and restarts it. When it returns
+// without an error the old token no longer works.
+func (s *Supervisor) RotateToken(id string, sc scope) (Database, error) {
+	s.mu.Lock()
+	inst := s.databases[id]
+	if inst == nil || !sc.allows(inst.rec) || inst.deleting {
+		s.mu.Unlock()
+		return Database{}, errNotFound
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return Database{}, errClosing
+	}
+	old := inst.token
+	inst.token = newToken()
+	if err := s.saveLocked(); err != nil {
+		inst.token = old
+		s.mu.Unlock()
+		return Database{}, err
+	}
+	s.mu.Unlock()
+
+	gone := make(chan struct{})
+	select {
+	case inst.restart <- gone:
+		<-gone
+	case <-inst.done: // being deleted or shut down
+	}
+	s.cfg.log.Info("database has a new token", "database", id)
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.viewLocked(inst), nil
 }
 

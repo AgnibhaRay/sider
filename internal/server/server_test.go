@@ -3,15 +3,10 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
-	"math/big"
 	"net"
 	"net/http"
 	"strings"
@@ -213,24 +208,8 @@ func TestTokensAreNotLogged(t *testing.T) {
 }
 
 func TestTLS(t *testing.T) {
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour), IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, _ := x509.ParseCertificate(der)
-	roots := x509.NewCertPool()
-	roots.AddCert(cert)
-	clientConfig := &tls.Config{RootCAs: roots, ServerName: "127.0.0.1"}
-	ts := startServer(t, newFakeStore(), Config{SubscriberQueueBytes: 1 << 16, TLS: &tls.Config{
-		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
-	}})
+	serverConfig, clientConfig := testCertificate(t)
+	ts := startServer(t, newFakeStore(), Config{SubscriberQueueBytes: 1 << 16, TLS: serverConfig})
 
 	connect := func() *client {
 		c := dial(t, ts.tcp)

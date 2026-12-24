@@ -128,7 +128,7 @@
       font-weight="400"
       letter-spacing="0.04em"
     >
-      LSM-Tree Key-Value Engine &bull; Sub-Millisecond &bull; Zero External Dependencies
+      LSM-Tree Key-Value Engine &#8226; Zero External Dependencies
     </text>
   </g>
 </svg>

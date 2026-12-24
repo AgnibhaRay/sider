@@ -13,6 +13,7 @@ const (
 	maxFlushBackoff   = 5 * time.Second
 	minCompactBackoff = time.Second
 	maxCompactBackoff = time.Minute
+	probeInterval     = time.Second
 
 	// With this many tables each flush is held back for a compaction to
 	// finish, or for flushDelay.
@@ -86,6 +87,28 @@ func (db *DB) syncLoop() {
 		if err := db.wal.sync(); err != nil {
 			db.fail(err)
 			return
+		}
+	}
+}
+
+// probeLoop finds out when writes work again after one has failed. It cannot be
+// left to the next write: while Health reports the failure there may be none.
+func (db *DB) probeLoop() {
+	defer db.background.Done()
+	for {
+		select {
+		case <-db.probeKick:
+		case <-db.closing:
+			return
+		}
+		for db.writeErr.Load() != nil {
+			if !db.sleep(probeInterval, nil) {
+				return
+			}
+			db.submit(newRequest(reqProbe, "")) // clears writeErr if it can
+			if db.failure() != nil {
+				return
+			}
 		}
 	}
 }
@@ -184,7 +207,7 @@ func (db *DB) install(change tableChange) error {
 	}
 
 	db.mu.Lock()
-	m := manifest{nextFile: db.nextFile, lastSeq: db.manifest.lastSeq, walSegment: db.manifest.walSegment, tables: metaOf(next)}
+	m := manifest{id: db.manifest.id, nextFile: db.nextFile, lastSeq: db.manifest.lastSeq, walSegment: db.manifest.walSegment, tables: metaOf(next)}
 	db.mu.Unlock()
 	if change.flushed != nil {
 		m.lastSeq, m.walSegment = change.flushed.lastSeq, change.flushed.nextSegment

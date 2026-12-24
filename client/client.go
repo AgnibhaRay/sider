@@ -173,12 +173,36 @@ func (c *Client) acquire(ctx context.Context) (*conn, error) {
 		}
 		c.discard(cn)
 	}
-	cn, err := c.dial(ctx)
-	if err != nil {
-		<-c.slots
-		return nil, err
+	// The dial belongs to the client, not to the caller. A caller whose timeout is
+	// too short for TCP, TLS and AUTH together gives up, but the next one finds the
+	// connection. Until the dial ends it takes up a slot.
+	type result struct {
+		cn  *conn
+		err error
 	}
-	return cn, nil
+	dialled := make(chan result)
+	go func() {
+		cn, err := c.dial(c.ctx)
+		select {
+		case dialled <- result{cn, err}:
+		case <-ctx.Done():
+			if err != nil {
+				<-c.slots
+			} else {
+				c.release(cn)
+			}
+		}
+	}()
+	select {
+	case r := <-dialled:
+		if r.err != nil {
+			<-c.slots
+			return nil, r.err
+		}
+		return r.cn, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 func (c *Client) popIdle() *conn {
@@ -214,10 +238,11 @@ func (c *Client) release(cn *conn) {
 }
 
 // exec runs n encoded commands on one connection, retrying when that is safe.
-func (c *Client) exec(ctx context.Context, buf []byte, n int, repeatable bool, each func(int, reply) error) error {
+// quiet is the longest silence to accept while waiting for a reply.
+func (c *Client) exec(ctx context.Context, buf []byte, n int, repeatable bool, quiet time.Duration, each func(int, reply) error) error {
 	var last error
 	for attempt := 0; ; attempt++ {
-		sent, err := c.tryExec(ctx, buf, n, each)
+		sent, err := c.tryExec(ctx, buf, n, quiet, each)
 		if err == nil {
 			return nil
 		}
@@ -236,12 +261,13 @@ func (c *Client) exec(ctx context.Context, buf []byte, n int, repeatable bool, e
 	}
 }
 
-func (c *Client) tryExec(ctx context.Context, buf []byte, n int, each func(int, reply) error) (sent bool, err error) {
+func (c *Client) tryExec(ctx context.Context, buf []byte, n int, quiet time.Duration, each func(int, reply) error) (sent bool, err error) {
 	cn, err := c.acquire(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer c.release(cn)
+	cn.readWait = quiet
 	return cn.roundTrip(ctx, buf, n, each)
 }
 

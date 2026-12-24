@@ -21,10 +21,14 @@ const (
 
 // manifest is the root of the database: what it does not name does not exist.
 //
-// Encoding: magic | next file(u64) | last sequence(u64) | WAL segment(u64) |
-// table count(u32) | per table, oldest first: number, size, entries (u64
-// each) | crc(u32) over all of it.
+// Encoding: magic | database id(u64) | next file(u64) | last sequence(u64) |
+// WAL segment(u64) | table count(u32) | per table, oldest first: number, size,
+// entries (u64 each) | crc(u32) over all of it.
 type manifest struct {
+	// id is random and also in the header of every WAL segment, so that the log of
+	// another database is never taken for ours. 0 means not chosen yet, which is
+	// how Checkpoint leaves it: each copy that is opened becomes its own database.
+	id       uint64
 	nextFile uint64
 	lastSeq  uint64 // every sequence up to this one is in the tables
 	// walSegment is the oldest segment needed. 0 means the database has never
@@ -39,6 +43,7 @@ type tableMeta struct {
 
 func (m *manifest) encode() []byte {
 	b := []byte(manifestMagic)
+	b = le.AppendUint64(b, m.id)
 	b = le.AppendUint64(b, m.nextFile)
 	b = le.AppendUint64(b, m.lastSeq)
 	b = le.AppendUint64(b, m.walSegment)
@@ -52,15 +57,15 @@ func (m *manifest) encode() []byte {
 }
 
 func decodeManifest(raw []byte) (*manifest, error) {
-	const fixed = len(manifestMagic) + 3*8 + 4
+	const fixed = len(manifestMagic) + 4*8 + 4
 	b, ok := checkCRC(raw)
 	if !ok || len(b) < fixed || string(b[:len(manifestMagic)]) != manifestMagic {
 		return nil, errors.New("bad checksum or header")
 	}
 	b = b[len(manifestMagic):]
-	m := &manifest{nextFile: le.Uint64(b), lastSeq: le.Uint64(b[8:]), walSegment: le.Uint64(b[16:])}
-	count := le.Uint32(b[24:])
-	b = b[28:]
+	m := &manifest{id: le.Uint64(b), nextFile: le.Uint64(b[8:]), lastSeq: le.Uint64(b[16:]), walSegment: le.Uint64(b[24:])}
+	count := le.Uint32(b[32:])
+	b = b[36:]
 	if uint64(len(b)) != uint64(count)*24 {
 		return nil, fmt.Errorf("%d tables do not fit %d bytes", count, len(b))
 	}

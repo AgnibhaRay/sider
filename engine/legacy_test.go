@@ -317,3 +317,30 @@ func FuzzLegacy(f *testing.F) {
 		}
 	})
 }
+
+// Starting an empty database next to old tables would hide that they were not
+// converted.
+func TestLegacyTablesNextToAnEmptyDirectory(t *testing.T) {
+	root := t.TempDir()
+	at := func(name string) string { return filepath.Join(root, name) }
+	must(t, os.Mkdir(at("wal"), 0o700))
+	for _, where := range []string{at(""), at("wal")} {
+		old := filepath.Join(where, "sstable_1700000000000000000.db")
+		must(t, os.WriteFile(old, nil, 0o600))
+		opts := Options{Dir: at("tables"), WALPath: at("wal/sider.wal"), Logger: quiet}
+		db, err := Open(opts)
+		if err == nil {
+			db.Close()
+			t.Fatalf("an empty database was started next to %s", old)
+		}
+		if !strings.Contains(err.Error(), filepath.Clean(where)) {
+			t.Errorf("the error does not name %s: %v", where, err)
+		}
+		must(t, os.Remove(old))
+	}
+	db := mustOpen(t, Options{Dir: at("tables"), WALPath: at("wal/sider.wal")})
+	must(t, db.Close())
+	// An existing database is not affected by what lies around it.
+	must(t, os.WriteFile(at("sstable_1.db"), nil, 0o600))
+	mustOpen(t, Options{Dir: at("tables"), WALPath: at("wal/sider.wal")})
+}

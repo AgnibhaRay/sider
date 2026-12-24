@@ -3,7 +3,9 @@ package server
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"slices"
@@ -34,6 +36,7 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/events", s.private(s.handleEvents))
 	mux.Handle("GET /api/monitor", s.private(s.handleEvents)) // name used by the web console
 	mux.Handle("GET /ws/monitor", s.private(s.handleWebSocket))
+	mux.Handle("POST /api/backup", s.private(s.handleBackup))
 	mux.HandleFunc("POST /api/exec", s.handleExec) // checks the token itself
 	return s.browserPolicy(mux)
 }
@@ -253,29 +256,82 @@ scan:
 }
 
 // handleExec runs one line-protocol command. The token may be in the body
-// instead of the Authorization header.
+// instead of the Authorization header, but then the body has to be small.
 func (s *Server) handleExec(w http.ResponseWriter, r *http.Request) {
 	var payload struct {
 		Command string `json:"command"`
 		Token   string `json:"token"`
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, int64(s.maxLine())*3/2) // JSON escapes take room
+	session := &lineSession{addr: r.RemoteAddr + " (HTTP)", authed: s.bearerAuthorized(r)}
+	limit := int64(s.maxLine()) * 3 / 2 // JSON escapes take room
+	if !session.authed {
+		limit = unauthLine
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-		status := http.StatusBadRequest
-		if _, tooLarge := err.(*http.MaxBytesError); tooLarge {
-			status = http.StatusRequestEntityTooLarge
+		var tooLarge *http.MaxBytesError
+		switch {
+		case !errors.As(err, &tooLarge):
+			writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		case session.authed:
+			writeError(w, http.StatusRequestEntityTooLarge, "request too large")
+		default:
+			writeError(w, http.StatusRequestEntityTooLarge, "request too large without a valid Authorization header")
 		}
-		writeError(w, status, "invalid JSON payload")
 		return
 	}
-	session := &lineSession{addr: r.RemoteAddr + " (HTTP)"}
-	session.authed = s.bearerAuthorized(r) || payload.Token != "" && s.authorized(payload.Token)
+	session.authed = session.authed || payload.Token != "" && s.authorized(payload.Token)
 	reply, _ := s.execLine(session, payload.Command)
 	status := http.StatusOK
 	if !session.authed && strings.HasPrefix(reply, "ERR NOAUTH") {
 		status = http.StatusUnauthorized
 	}
-	writeJSON(w, status, map[string]any{"command": payload.Command, "response": reply})
+	out := map[string]any{"command": payload.Command}
+	text, encoding := jsonText(reply)
+	out["response"] = text
+	if encoding != "" {
+		out["response_encoding"] = encoding
+	}
+	writeJSON(w, status, out)
+}
+
+// handleBackup makes a backup, with the name in the body if there is one, and
+// answers when it is durable.
+func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
+	var payload struct {
+		Name *string `json:"name"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	if err := json.NewDecoder(r.Body).Decode(&payload); err != nil && err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid JSON payload")
+		return
+	}
+	name := newBackupName(time.Now())
+	if payload.Name != nil {
+		name = *payload.Name
+	}
+	// Copying to another disk can take longer than the server's timeouts.
+	rc := http.NewResponseController(w)
+	rc.SetReadDeadline(time.Time{})
+	rc.SetWriteDeadline(time.Time{})
+	err := s.backup(name)
+	rc.SetWriteDeadline(time.Now().Add(streamWriteWait))
+	if err == nil {
+		writeJSON(w, http.StatusOK, map[string]string{"name": name})
+		return
+	}
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, errBackupsOff):
+		status = http.StatusNotFound
+	case errors.Is(err, errBackupName):
+		status = http.StatusBadRequest
+	case errors.Is(err, errBackupExists), errors.Is(err, errBackupRunning):
+		status = http.StatusConflict
+	case errors.Is(err, errShuttingDown):
+		status = http.StatusServiceUnavailable
+	}
+	writeError(w, status, s.errText(err))
 }
 
 // handleEvents streams command events as server-sent events.

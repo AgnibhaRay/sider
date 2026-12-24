@@ -32,6 +32,7 @@ const shutdownTimeout = 10 * time.Second
 type config struct {
 	port, httpPort   string
 	dataDir, walFile string
+	backupDir        string
 	name             string
 	authToken        string
 	authTokenFile    string
@@ -105,6 +106,14 @@ func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
 		}
 	}()
 
+	var backups *server.BackupDir
+	if cfg.backupDir != "" {
+		if backups, err = server.OpenBackupDir(cfg.backupDir, cfg.dataDir, cfg.walFile); err != nil {
+			return fmt.Errorf("cannot use the backup directory (--backup-dir): %w", err)
+		}
+		defer backups.Close()
+	}
+
 	tcp, err := net.Listen("tcp", cfg.port)
 	if err != nil {
 		return fmt.Errorf("cannot listen for clients (--port): %w", err)
@@ -122,20 +131,30 @@ func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
 		warnIfExposed(log, cfg, "HTTP", web.Addr())
 	}
 
+	listeners := 1
+	if web != nil {
+		listeners = 2
+	}
+	maxClients := server.FitMaxClients(cfg.maxClients, listeners)
+	if maxClients < cfg.maxClients {
+		log.Warn("lowered --max-clients to fit the limit on open files (ulimit -n)", "max_clients", maxClients, "wanted", cfg.maxClients)
+	}
+
 	srv := server.New(db, server.Config{
 		Name:          cfg.name,
 		Version:       version,
 		AuthToken:     cfg.authToken,
-		MaxClients:    cfg.maxClients,
+		MaxClients:    maxClients,
 		IdleTimeout:   cfg.idleTimeout,
 		CORSOrigins:   splitList(cfg.corsOrigins),
 		MemtableLimit: cfg.memtableLimit,
 		SyncMode:      cfg.sync,
 		TLS:           cfg.tls,
+		Backups:       backups,
 		Logger:        log,
 	})
 	log.Info("sider is ready", "version", version, "name", cfg.name, "tcp", tcp.Addr().String(), "http", httpAddr,
-		"data_dir", cfg.dataDir, "wal", cfg.walFile, "sync", cfg.sync, "auth", cfg.authToken != "", "tls", cfg.tls != nil)
+		"data_dir", cfg.dataDir, "wal", cfg.walFile, "backup_dir", cfg.backupDir, "sync", cfg.sync, "auth", cfg.authToken != "", "tls", cfg.tls != nil)
 
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(tcp, web) }()
@@ -171,6 +190,7 @@ func parseConfig(args []string, env func(string) (string, bool), output io.Write
 	fs.StringVar(&c.httpPort, "http-port", "127.0.0.1:4001", "HTTP address, same forms as --port; empty disables HTTP")
 	fs.StringVar(&c.dataDir, "data-dir", "data", "directory for tables")
 	fs.StringVar(&c.walFile, "wal-file", "sider.wal", "write-ahead log path")
+	fs.StringVar(&c.backupDir, "backup-dir", "", "directory for backups made with BACKUP or POST /api/backup; empty disables them")
 	fs.StringVar(&c.name, "name", "sider-primary", "instance name shown in stats")
 	fs.StringVar(&c.authToken, "auth-token", "", "token clients must present; visible in process listings, prefer --auth-token-file")
 	fs.StringVar(&c.authTokenFile, "auth-token-file", "", "file containing the token")
@@ -233,6 +253,9 @@ func (c *config) validate() error {
 		return errors.New("data-dir and wal-file must not be empty")
 	}
 	c.dataDir, c.walFile = filepath.Clean(c.dataDir), filepath.Clean(c.walFile)
+	if c.backupDir != "" {
+		c.backupDir = filepath.Clean(c.backupDir)
+	}
 
 	switch c.sync {
 	case "always":

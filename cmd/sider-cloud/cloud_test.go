@@ -152,6 +152,7 @@ func TestEverythingButHealthNeedsTheAdminToken(t *testing.T) {
 		{"GET", "/api/databases/" + db.ID}, {"DELETE", "/api/databases/" + db.ID},
 		{"GET", "/api/databases/" + db.ID + "/stats"}, {"GET", "/api/databases/" + db.ID + "/keys"},
 		{"GET", "/api/databases/" + db.ID + "/events"}, {"POST", "/api/databases/" + db.ID + "/exec"},
+		{"POST", "/api/databases/" + db.ID + "/token"},
 		{"OPTIONS", "/api/databases"}, {"GET", "/"}, {"GET", "/unknown"},
 	}
 	for _, auth := range []string{"", "Bearer", "Bearer ", "Bearer wrong", "Bearer " + testAdminToken + "x",
@@ -224,7 +225,7 @@ func TestOwnersSeeOnlyTheirDatabases(t *testing.T) {
 	}
 
 	for _, target := range []Database{bob, nobody} {
-		for _, rq := range [][2]string{{"GET", ""}, {"DELETE", ""}, {"GET", "/stats"}, {"GET", "/keys"}, {"GET", "/events"}, {"POST", "/exec"}} {
+		for _, rq := range [][2]string{{"GET", ""}, {"DELETE", ""}, {"GET", "/stats"}, {"GET", "/keys"}, {"GET", "/events"}, {"POST", "/exec"}, {"POST", "/token"}} {
 			status, body := f.call(rq[0], "/api/databases/"+target.ID+rq[1], "alice", "{}")
 			if status != http.StatusNotFound || strings.Contains(body, target.Token) {
 				t.Errorf("alice: %s %s%s: got %d %s", rq[0], target.Name, rq[1], status, body)
@@ -323,6 +324,74 @@ func TestChildCommandLine(t *testing.T) {
 	if want := fmt.Sprintf("sider://default:%s@db.example:%d", db.Token, db.TCPPort); db.ConnectionURI != want {
 		t.Errorf("connection_uri: got %s, want %s", db.ConnectionURI, want)
 	}
+}
+
+func TestRotateToken(t *testing.T) {
+	f := newFixture(t, "").start()
+	db := f.create("db", "alice")
+	stats := "http://" + fmt.Sprintf("127.0.0.1:%d", db.HTTPPort) + "/api/stats"
+	try := func(token string) int {
+		req, _ := http.NewRequest("GET", stats, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return 0
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if got := try(db.Token); got != 200 {
+		t.Fatalf("before: %d", got)
+	}
+	status, body := f.call("POST", "/api/databases/"+db.ID+"/token", "alice", "")
+	var rotated Database
+	if err := json.Unmarshal([]byte(body), &rotated); err != nil || status != 200 {
+		t.Fatalf("%d %s", status, body)
+	}
+	if rotated.ID != db.ID || rotated.Token == db.Token || !strings.HasPrefix(rotated.Token, "sdr_live_") ||
+		!strings.Contains(rotated.ConnectionURI, rotated.Token) {
+		t.Fatalf("%s", body)
+	}
+	if n := f.countEvents("stop " + db.ID); n != 1 {
+		t.Errorf("answered before the process with the old token had stopped (%d)", n)
+	}
+	eventually(t, "the new token works", func() bool { return try(rotated.Token) == 200 })
+	if got := try(db.Token); got != http.StatusUnauthorized {
+		t.Errorf("old token: %d", got)
+	}
+	eventually(t, "the supervisor uses the new token", func() bool {
+		status, _ := f.call("GET", "/api/databases/"+db.ID+"/stats", "alice", "")
+		return status == 200
+	})
+
+	// It is kept across a restart of the supervisor.
+	records, err := loadRegistry(f.cfg.registryPath)
+	if err != nil || records[db.ID].Token != rotated.Token {
+		t.Errorf("registry: %+v, %v", records, err)
+	}
+	if status, _ := f.call("POST", "/api/databases/sdr-db-00000000/token", "", ""); status != http.StatusNotFound {
+		t.Errorf("unknown database: %d", status)
+	}
+}
+
+// A database that does not start can get a new token too, and tries it at once.
+func TestRotateTokenOfAFailingDatabase(t *testing.T) {
+	f := newFixture(t, "")
+	f.cfg.minBackoff, f.cfg.maxBackoff = time.Hour, time.Hour
+	f.start()
+	db := f.create("db", "")
+	f.call("POST", "/api/databases/"+db.ID+"/exec", "", `{"command":"CRASH"}`)
+	eventually(t, "it is down", func() bool {
+		got, _ := f.sup.Get(db.ID, scope{})
+		return got.Status == statusRestarting
+	})
+	if status, body := f.call("POST", "/api/databases/"+db.ID+"/token", "", ""); status != 200 {
+		t.Fatalf("%d %s", status, body)
+	}
+	eventually(t, "it runs", func() bool {
+		got, _ := f.sup.Get(db.ID, scope{})
+		return got.Status == statusRunning && got.Token != db.Token
+	})
 }
 
 func TestCreateFailsWhenTheChildDoesNotStart(t *testing.T) {
@@ -647,5 +716,20 @@ func TestConcurrentUse(t *testing.T) {
 	wg.Wait()
 	if list := f.sup.List(scope{}); len(list) != 0 {
 		t.Errorf("left over: %+v", list)
+	}
+}
+
+func TestChildEnvironment(t *testing.T) {
+	t.Setenv("SIDER_BACKUP_DIR", "/shared")
+	t.Setenv("SIDER_AUTH_TOKEN", "outer")
+	t.Setenv("SIDER_LOG_FORMAT", "json")
+	env := strings.Join(childEnv("inner"), "\n") + "\n"
+	for want, present := range map[string]bool{
+		"SIDER_AUTH_TOKEN=inner\n": true, "SIDER_LOG_FORMAT=json\n": true,
+		"outer": false, "SIDER_BACKUP_DIR": false, "SIDER_CLOUD_": false,
+	} {
+		if strings.Contains(env, want) != present {
+			t.Errorf("%q present: %v", want, !present)
+		}
 	}
 }

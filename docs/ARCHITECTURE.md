@@ -23,7 +23,8 @@ The module is `github.com/AgnibhaRay/sider/v2`, targets Go 1.24, and has no depe
 2. A write that returns an error is never reported as successful. After a restart it is either entirely present or entirely absent, never partial.
 3. Every batch, including a multi-key `Delete` or `PutAll`, is atomic: readers and a restart after a crash see all of it or none.
 4. No stored byte is returned without its checksum having been verified. Corruption is an error, never a wrong value or a silent "not found".
-5. If a WAL fsync fails, the engine becomes read-only until restarted (a failed fsync cannot be retried safely). Failed syncs of tables, the manifest or a directory are failed flushes or compactions: they are retried with new files (guarantee 6). If a WAL append fails (for example, disk full), it is rolled back by truncation and the engine keeps running; if the rollback fails too, the engine becomes read-only.
+5. If a WAL fsync fails, the engine becomes read-only until restarted (a failed fsync cannot be retried safely). The restart writes the bytes it recovered from the newest segment again and syncs them before it accepts writes, because after a failed fsync the operating system may show data that is not on disk and never write it. Failed syncs of tables, the manifest or a directory are failed flushes or compactions: they are retried with new files (guarantee 6). If a WAL append fails (for example, disk full), it is rolled back by truncation and the engine keeps running; if the rollback fails too, the engine becomes read-only.
+   `Health`, and with it `/ready`, reports an error from the first failed append on. Until writes work again the engine makes a 64 KiB test append every second, so it recovers by itself once there is space. Deletes are appends too, and are refused on a full disk.
 6. A failed flush never discards the WAL. The memtable stays readable, the flush is retried with backoff, and writes start failing with `ErrStorage` once too many memtables are waiting.
 7. Unreadable WAL tail bytes are copied to a `*.corrupt-<unix-nanos>` file and logged before being cut off. They are never silently dropped.
 
@@ -38,7 +39,7 @@ A write is visible to readers only once it is durable to the level of the sync m
 ## Files
 
 * `<dir>/LOCK`: exclusive process lock.
-* `<dir>/MANIFEST`: live tables oldest to newest, next file number, last flushed sequence, oldest needed WAL segment, checksum. Replaced atomically: write temp, sync, rename, sync directory. A flush or compaction commits when the rename is durable.
+* `<dir>/MANIFEST`: live tables oldest to newest, next file number, last flushed sequence, oldest needed WAL segment, the random id of the database, checksum. Replaced atomically: write temp, sync, rename, sync directory. A flush or compaction commits when the rename is durable.
 * `<dir>/<number>.sst`: immutable sorted table.
 * `<walpath>.<number>`: WAL segments. A segment is deleted only after a manifest that no longer needs it is durable.
 
@@ -46,9 +47,11 @@ Files not named by the manifest are orphans from an interrupted operation and ar
 
 ### WAL
 
-An 8-byte magic, then records: `crc32c(u32) | length(u32) | payload`. The CRC covers the length and the payload. The payload holds the first sequence number, the operation count and the operations (`kind | key length | value length | expiry unix nanos | key | value`). Lengths are validated before anything is allocated.
+A segment starts with an 8-byte magic, the id of its database (`u64`) and a CRC of both. Then follow records: `crc32c(u32) | length(u32) | payload`. The CRC covers the length and the payload. The payload holds the first sequence number, the operation count and the operations (`kind | key length | value length | expiry unix nanos | key | value`). Lengths are validated before anything is allocated.
 
 Recovery replays segments in order, skipping sequences already in tables. In the newest segment an invalid record ends recovery there (guarantee 7). In any older segment it is `ErrCorrupt`.
+
+`Open` refuses a WAL path whose segments carry the id of another database, even if they hold no records, and never deletes or overwrites a segment it did not create. Two databases may therefore not share a WAL path. The id is chosen when the first segment is created. A backup has none yet, so each copy of it that is opened becomes a database of its own and does not accept the log of the original or of another copy.
 
 ### Tables
 
@@ -58,15 +61,34 @@ Blocks of about 16 KiB of sorted entries, each with a CRC, then an index block (
 
 Runs in the background without blocking reads or writes. It merges adjacent runs of similar size so that newer data always shadows older data. Tombstones and expired entries are dropped only when the merge includes the oldest table; otherwise an expired entry becomes a tombstone. Replaced tables are deleted after the manifest is durable and the last reader has finished.
 
+A table with a block that cannot be read is left out of automatic compaction, together with everything older, so that the tables written since are still merged. `Stats` and `/metrics` count such tables. `COMPACT` includes it and fails with `ErrCorrupt`.
+
+## Backups
+
+`Checkpoint` writes an independent database to an empty directory: it flushes the memtables, hard-links the live tables (or copies and syncs them, if links are not possible) and writes a manifest that needs no WAL. The result is one point in time. It holds every write acknowledged before the call, and possibly some made during it. Reads, writes and compaction continue meanwhile; tables that a compaction replaces are kept until the checkpoint has them. The tables are not re-read, so damage already on the disk is copied and found when the copy is read.
+
+With `--backup-dir` the server offers this as `BACKUP [name]` and `POST /api/backup`:
+
+* A backup is made in `<backup-dir>/.partial-<name>`, then renamed to `<backup-dir>/<name>`, and the directory is synced before the reply. Whatever is visible under a valid name is complete.
+* A failed backup is removed. One interrupted by a crash is removed at the next start; one interrupted by a shutdown, at once. Nothing else in the directory is ever deleted.
+* Names are 1 to 128 of `A-Z a-z 0-9 . - _`, not starting with a dot. An existing name is refused. The default is the UTC time and a random suffix.
+* One backup runs at a time; a second request is refused, not queued. It continues if the client that asked disconnects.
+* `<backup-dir>/.lock` keeps a second server out. The directory may not be the data directory, be inside it, or contain it or the directory of the WAL. Symbolic links are followed for this check.
+* The line protocol, and with it `/api/exec`, has no `BACKUP`.
+
+A database without an id, which is what a backup is, refuses to open if there are segments at its WAL path.
+
 ## Upgrading from v2.1 and earlier
 
 Old data had no checksums or headers: a WAL at exactly `<walpath>` and tables named `sstable_<nanos>[_compacted].db`. `Open` detects them, converts them to the new format, commits the manifest, and only then moves the originals to `<dir>/legacy-backup/`. An interrupted conversion restarts from the originals. Records are length-validated; a WAL that ends mid-record is recovered up to that point and the remainder is reported. The upgrade is one-way: to go back, restore the backup.
 
 A damaged table stops the upgrade with `ErrCorrupt`, naming the file. Zero-filled regions, which a power loss can leave, count as damage. A table torn because v2.1 was killed during `COMPACT` looks the same as real loss, although its inputs are still there; move the named file out of the directory to continue without it.
 
+`Open` does not create an empty database if the parent of its directory or the directory of its WAL holds tables of v2.1: the path is then almost certainly wrong.
+
 ## Protocols
 
-One TCP port serves both protocols, chosen from the first byte of a connection: `*` means RESP2, anything else the line protocol.
+One TCP port serves both protocols, chosen from the first byte of a connection: `*` means RESP2, anything else the line protocol. Line breaks before it are skipped. A TLS handshake (0x16) on a port without TLS closes the connection: a web page can put line breaks and commands of its choice inside one.
 
 ### Line protocol
 
@@ -80,7 +102,7 @@ An empty key and `CLEAR` with an empty prefix are errors.
 
 ### RESP2
 
-Any Redis client works for: `AUTH HELLO PING ECHO QUIT SELECT(0) CLIENT COMMAND INFO DBSIZE GET SET(EX PX EXAT PXAT NX XX KEEPTTL GET IFEQ) SETNX SETEX PSETEX MGET MSET DEL UNLINK DELIFEQ EXISTS EXPIRE PEXPIRE EXPIREAT PEXPIREAT PERSIST TTL PTTL INCR DECR INCRBY DECRBY STRLEN TYPE KEYS SCAN(MATCH COUNT TYPE) SUBSCRIBE UNSUBSCRIBE PUBLISH`, plus Sider's `CLEAR prefix` and `COMPACT`. Pipelining is supported. Unknown commands return `ERR unknown command`. `HELLO 3` returns `NOPROTO`. Most clients then fall back to RESP2; node-redis 6 does not and needs `RESP: 2` in its options.
+Any Redis client works for: `AUTH HELLO PING ECHO QUIT SELECT(0) CLIENT COMMAND INFO DBSIZE GET SET(EX PX EXAT PXAT NX XX KEEPTTL GET IFEQ) SETNX SETEX PSETEX MGET MSET DEL UNLINK DELIFEQ EXISTS EXPIRE PEXPIRE EXPIREAT PEXPIREAT PERSIST TTL PTTL INCR DECR INCRBY DECRBY STRLEN TYPE KEYS SCAN(MATCH COUNT TYPE) SUBSCRIBE UNSUBSCRIBE PUBLISH`, plus Sider's `CLEAR prefix`, `COMPACT` and `BACKUP [name]`. Pipelining is supported, within the limit below. Empty lines between commands are ignored. Unknown commands return `ERR unknown command`. `HELLO 3` returns `NOPROTO`. Most clients then fall back to RESP2; node-redis 6 does not and needs `RESP: 2` in its options.
 
 `internal/server/redis_test.go` compares replies, errors included, with a real `redis-server` and lists the intended differences. Beyond unsupported commands: the empty key is refused, `EXPIRE` has no `NX`/`XX`/`GT`/`LT`, and `PING` works before authentication.
 
@@ -88,7 +110,7 @@ Any Redis client works for: `AUTH HELLO PING ECHO QUIT SELECT(0) CLIENT COMMAND 
 
 `SCAN` goes in key order and returns every key present throughout exactly once. A cursor is a random number that the server maps to the last key examined. The table is bounded (16384 cursors, 16 MiB, least recently used evicted) and does not survive a restart; an unknown cursor is an error, never a shortened scan. A page can hold one key more than `COUNT` if data from v2.1 contains the empty key.
 
-Replies to a pipeline are batched, and flushed at least every 100 ms while it runs. Each write in a pipeline waits for its own sync in `SyncAlways`; use `MSET` for bulk loading.
+Replies to a pipeline are batched, and flushed at least every 100 ms while it runs. A client may send a whole pipeline before it reads: up to 64 MiB of replies wait in memory. Beyond that the server stops reading commands until the client has read some, and disconnects it, with a log line and `sider_stuck_clients_dropped_total`, if it accepts nothing for 30 seconds. Each write in a pipeline waits for its own sync in `SyncAlways`; use `MSET` for bulk loading.
 
 Pub/sub is at-most-once and in memory. A subscriber that falls too far behind is disconnected rather than allowed to block publishers.
 
@@ -96,6 +118,7 @@ Pub/sub is at-most-once and in memory. A subscriber that falls too far behind is
 
 * TCP and HTTP listen on loopback by default. Listening more widely without a token logs a prominent warning.
 * With a token set, everything except `PING`, `AUTH`, `HELLO`, `QUIT` and HTTP `/health` and `/ready` requires it. HTTP uses `Authorization: Bearer <token>`. Tokens are compared in constant time and can come from the environment or a file so they do not show in process listings.
-* Request sizes, connection counts and idle time are bounded.
+* Request sizes and connection counts are bounded. `--max-clients` is lowered at startup if the limit on open files would leave the engine fewer than 256. Idle time is unlimited unless `--idle-timeout` is set.
+* A TCP client that has not authenticated has 30 seconds to do so, and at most 16 KiB per command and of waiting replies. When all connections are taken, a new one replaces the oldest that has not authenticated. An HTTP request without a valid `Authorization` header may have a body of 16 KiB; only `/api/exec` accepts one at all, because the token may be inside.
 * Browsers get no CORS access unless origins are configured. Without a token, HTTP requests with an `Origin` that is not configured are refused, and so are requests to a loopback address whose `Host` is a name other than `localhost` (DNS rebinding). `/health` and `/ready` are exempt.
 * TLS is available on both listeners.

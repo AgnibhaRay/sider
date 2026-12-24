@@ -70,7 +70,7 @@ func (db *DB) Checkpoint(ctx context.Context, dir string) (err error) {
 		return err
 	}
 	created = append(created, filepath.Join(dir, manifestName))
-	m.walSegment = 0
+	m.id, m.walSegment = 0, 0
 	_, err = writeManifest(db.fs, dir, &m)
 	return err
 }

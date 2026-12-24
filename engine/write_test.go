@@ -217,11 +217,17 @@ func TestAppendFailureIsRolledBack(t *testing.T) {
 				t.Fatalf("Set = %v, %v", ok, err)
 			}
 			wantDump(t, db, map[string]string{"before": "1"})
-			must(t, db.Health())
+			wantErr(t, db.Health(), ErrStorage)
+			wantErr(t, db.Health(), syscall.ENOSPC)
+			if n := db.Stats().WriteFailures; n != 4 {
+				t.Errorf("%d refused writes counted, want 4", n)
+			}
 			if got := db.Stats().WALBytes; got != size {
 				t.Errorf("WAL grew from %d to %d", size, got)
 			}
 			fault.Disable()
+			// Nobody may be writing while the database reports that it is not ready.
+			eventually(t, "the database notices that writes work", func() bool { return db.Health() == nil })
 			mustPut(t, db, "after", "3")
 			want := map[string]string{"before": "1", "after": "3"}
 			wantDump(t, db, want)
@@ -496,12 +502,13 @@ func TestSegmentCreationFailure(t *testing.T) {
 		fault := ffs.Add(rule)
 		wantErr(t, db.Flush(bg), ErrStorage)
 		fault.Disable()
-		must(t, db.Health())
+		wantErr(t, db.Health(), ErrStorage)
 		if n := len(glob(t, db.opts.Dir, "sider.wal.*")); n != 1 {
 			t.Fatalf("%v: %d segments left", rule, n)
 		}
 		mustPut(t, db, "k", "2")
 	}
+	eventually(t, "the database notices that writes work", func() bool { return db.Health() == nil })
 	must(t, db.Flush(bg))
 	wantDump(t, reopen(t, db), map[string]string{"k": "2"})
 
@@ -590,5 +597,26 @@ func TestPutAllIsAtomicForReaders(t *testing.T) {
 				t.Fatalf("a reader saw half a PutAll: %v", entries)
 			}
 		}
+	}
+}
+
+// Almost full is not ready either: small writes may still fit in the last block
+// of the log while most fail. One probe that succeeds must not leave a trace.
+func TestHealthNeedsRoomForMoreThanOneWrite(t *testing.T) {
+	db, ffs := faulty(t, Options{Sync: SyncNever})
+	mustPut(t, db, "k", "1")
+	fault := ffs.Add(vfs.FaultRule{Op: vfs.OpWrite, Path: "sider.wal.*", ShortWrite: 100, Nth: 1})
+	wantErr(t, db.Put("lost", nil, 0), ErrStorage)
+	full := ffs.Add(vfs.FaultRule{Op: vfs.OpWrite, Path: "sider.wal.*", ShortWrite: 100, Nth: 2})
+	fault.Disable()
+	mustPut(t, db, "small", "1")
+	wantErr(t, db.Health(), ErrStorage)
+	eventually(t, "a probe failed", func() bool { return full.Fired() == 1 })
+	wantErr(t, db.Health(), ErrStorage)
+	eventually(t, "a probe succeeded", func() bool { return db.Health() == nil })
+	db = reopen(t, db)
+	wantDump(t, db, map[string]string{"k": "1", "small": "1"})
+	if n := db.Stats().RecoveryDropped; n != 0 {
+		t.Errorf("a probe left %d bytes", n)
 	}
 }

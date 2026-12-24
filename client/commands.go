@@ -15,7 +15,12 @@ import (
 // NoExpiry is what TTL returns for a key that never expires.
 const NoExpiry time.Duration = -1
 
-const scanCount = "256"
+const (
+	scanCount = "256"
+	// slowReply stands in for ReadTimeout when only the context limits a call. A
+	// dead server is still noticed, by TCP keep-alive.
+	slowReply = 7 * 24 * time.Hour
+)
 
 // command is a request and the way to read its reply. The Client and Pipeline
 // methods share these definitions.
@@ -24,6 +29,7 @@ type command[T any] struct {
 	// repeatable means running the command twice leaves the same state and gives
 	// the same reply as running it once.
 	repeatable bool
+	slow       bool // the server may be silent for longer than ReadTimeout
 	decode     func(reply) (T, error)
 	err        error // the arguments are invalid; nothing may be sent
 }
@@ -41,8 +47,12 @@ func run[T any](ctx context.Context, c *Client, cmd command[T]) (T, error) {
 	if cmd.err != nil {
 		return zero, cmd.err
 	}
+	quiet := c.opts.ReadTimeout
+	if cmd.slow {
+		quiet = slowReply
+	}
 	var result error
-	err := c.exec(ctx, appendCommand(nil, cmd.args), 1, cmd.repeatable, func(_ int, r reply) error {
+	err := c.exec(ctx, appendCommand(nil, cmd.args), 1, cmd.repeatable, quiet, func(_ int, r reply) error {
 		out, result = cmd.read(r)
 		return fatal(result)
 	})
@@ -313,7 +323,8 @@ func (c *Client) MGet(ctx context.Context, keys ...string) ([][]byte, error) {
 }
 
 // MSet stores all values without expiry, atomically: all of them are stored or
-// none. After a network error it is unknown which, as for any write.
+// none. After a network error it is unknown which, as for any write. The server
+// refuses more than 64 MiB or 524,287 pairs in one call.
 func (c *Client) MSet(ctx context.Context, values map[string][]byte) error {
 	if len(values) == 0 {
 		return nil
@@ -374,12 +385,14 @@ func (c *Client) Scan(ctx context.Context, prefix string) iter.Seq2[string, erro
 
 // ClearPrefix deletes every key that starts with prefix and returns how many
 // there were. An empty prefix, which would delete everything, is refused. After
-// an error some of the keys may be gone; calling it again is safe.
+// an error some of the keys may be gone; calling it again is safe. The server
+// answers when it has finished, so only the context limits the call, not
+// ReadTimeout.
 func (c *Client) ClearPrefix(ctx context.Context, prefix string) (int64, error) {
 	if prefix == "" {
 		return 0, errors.New("sider: ClearPrefix needs a prefix")
 	}
-	return run(ctx, c, command[int64]{args: args("CLEAR", prefix), decode: decodeInt})
+	return run(ctx, c, command[int64]{args: args("CLEAR", prefix), slow: true, decode: decodeInt})
 }
 
 // Publish sends payload to the current subscribers of channel and returns how
@@ -388,10 +401,26 @@ func (c *Client) Publish(ctx context.Context, channel string, payload []byte) (i
 	return run(ctx, c, publishCmd(channel, payload))
 }
 
-// Ping checks that the server answers and accepts the token.
+// Backup makes a backup in the server's --backup-dir and returns its name once
+// it is complete and on disk. An empty name lets the server choose one. ReadTimeout
+// does not apply, because copying to another disk can take minutes; only the
+// context limits the call. If that ends first, the server carries on: give a name
+// to be able to tell which backup it was. Backup is never repeated once sent.
+func (c *Client) Backup(ctx context.Context, name string) (string, error) {
+	a := args("BACKUP")
+	if name != "" {
+		a = append(a, []byte(name))
+	}
+	got, err := run(ctx, c, command[[]byte]{args: a, slow: true, decode: decodeBulk})
+	return string(got), err
+}
+
+// Ping checks that the server answers and accepts the token, or needs none.
 func (c *Client) Ping(ctx context.Context) error {
-	_, err := run(ctx, c, command[bool]{args: args("PING"), repeatable: true, decode: func(r reply) (bool, error) {
-		if r.kind != '+' || string(r.str) != "PONG" {
+	// The server answers PING without a token too, so that would not show that one
+	// is missing.
+	_, err := run(ctx, c, command[bool]{args: args("ECHO", "PING"), repeatable: true, decode: func(r reply) (bool, error) {
+		if r.kind != '$' || string(r.str) != "PING" {
 			return false, wrongType(r)
 		}
 		return true, nil

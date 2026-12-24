@@ -4,6 +4,7 @@
 package server
 
 import (
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -37,6 +38,7 @@ type Store interface {
 	Scan(opts engine.ScanOptions) (entries []engine.Entry, next string, err error)
 	Count(prefix string) (int, error)
 	Compact(ctx context.Context) error
+	Checkpoint(ctx context.Context, dir string) error
 	Health() error
 	Stats() engine.Stats
 }
@@ -52,6 +54,7 @@ type Config struct {
 	MemtableLimit int           // only reported in stats
 	SyncMode      string        // only reported in INFO
 	TLS           *tls.Config   // enables TLS on both listeners
+	Backups       *BackupDir    // nil disables BACKUP and /api/backup; the caller closes it after Shutdown
 	Logger        *slog.Logger
 
 	// Largest accepted key and value. They must be at least the engine's own
@@ -78,6 +81,7 @@ type Server struct {
 
 	sseHeartbeat time.Duration
 	wsPing       time.Duration
+	authTimeout  time.Duration // from connecting to authenticating
 
 	ctx        context.Context // cancelled when shutdown begins
 	cancel     context.CancelFunc
@@ -89,6 +93,7 @@ type Server struct {
 	tcpPort  string
 	httpPort string
 	conns    map[*conn]struct{}
+	unauthed *list.List // of *conn, oldest first
 	closing  bool
 }
 
@@ -115,7 +120,9 @@ func New(store Store, cfg Config) *Server {
 		start:        time.Now(),
 		sseHeartbeat: 15 * time.Second,
 		wsPing:       30 * time.Second,
+		authTimeout:  30 * time.Second,
 		conns:        make(map[*conn]struct{}),
+		unauthed:     list.New(),
 	}
 	s.broker = newBroker(func(sub *subscriber) {
 		s.log.Warn("disconnected slow subscriber", "addr", sub.addr)
@@ -324,6 +331,8 @@ func absent(err error) bool {
 var clientErrors = []error{
 	engine.ErrNotFound, engine.ErrClosed, engine.ErrCorrupt, engine.ErrReadOnly, engine.ErrStorage,
 	engine.ErrKeyTooLarge, engine.ErrValueTooLarge, engine.ErrEmptyKey, engine.ErrNotInteger, engine.ErrOverflow,
+	errBackupsOff, errBackupName, errBackupExists, errBackupRunning, errShuttingDown,
+	errBackupFailed, // last: it wraps the cause, which is more useful if it is one of the above
 }
 
 // errText describes err to a client. Details such as file paths go to the log.

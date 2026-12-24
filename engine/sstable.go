@@ -200,15 +200,16 @@ type blockRef struct {
 // table is an open, immutable table. It is reference counted: when the last
 // tableSet holding it goes away the file is closed.
 type table struct {
-	f        vfs.File
-	num      uint64
-	size     int64
-	entries  uint64
-	volatile uint64
-	index    []blockRef
-	filter   bloom
-	refs     atomic.Int32
-	obsolete atomic.Bool // no longer in the manifest; delete the file once closed
+	f          vfs.File
+	num        uint64
+	size       int64
+	entries    uint64
+	volatile   uint64
+	index      []blockRef
+	filter     bloom
+	refs       atomic.Int32
+	obsolete   atomic.Bool // no longer in the manifest; delete the file once closed
+	unreadable atomic.Bool // a compaction could not read it
 }
 
 func openTable(f vfs.File, num uint64) (*table, error) {

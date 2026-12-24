@@ -8,6 +8,7 @@ import (
 	"math/bits"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -375,4 +376,50 @@ func TestCloseDuringEverything(t *testing.T) {
 		}
 		must(t, db.Close())
 	}
+}
+
+// One damaged block must not keep everything written later from being compacted.
+func TestDamagedTableDoesNotStopCompaction(t *testing.T) {
+	opts := Options{Dir: t.TempDir(), Sync: SyncNever, MemtableBytes: 16 << 10}
+	db := mustOpen(t, opts)
+	want := map[string]string{}
+	for i := range 2000 {
+		k, v := fill(i)
+		mustPut(t, db, k, v)
+		want[k] = v
+	}
+	must(t, db.Compact(bg))
+	must(t, db.Close())
+	flipByte(t, glob(t, opts.Dir, "*.sst")[0], 100) // the first block
+
+	db = mustOpen(t, opts)
+	if _, err := db.Delete("key01000"); err != nil {
+		t.Fatal(err)
+	}
+	delete(want, "key01000")
+	for round := 0; db.Stats().Compactions < 3; round++ {
+		if round > 500 {
+			t.Fatalf("no compaction: %+v", db.Stats())
+		}
+		for i := range 100 {
+			mustPut(t, db, fmt.Sprintf("key%05d", 500+i), strings.Repeat(strconv.Itoa(round%10), 200))
+			want[fmt.Sprintf("key%05d", 500+i)] = strings.Repeat(strconv.Itoa(round%10), 200)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	eventually(t, "the tables have been merged", func() bool { return db.Stats().Tables < maxTables })
+	s := db.Stats()
+	if s.UnreadableTables != 1 || s.CompactionFailures == 0 {
+		t.Errorf("%+v", s)
+	}
+	must(t, db.Health())
+	wantErr(t, db.Compact(bg), ErrCorrupt) // asked for everything
+	for k, v := range want {
+		if k >= "key00200" { // well clear of the damage
+			wantGet(t, db, k, v)
+		}
+	}
+	wantGet(t, db, "key01000", "(none)") // the tombstone is still needed
+	_, err := db.Get("key00000")
+	wantErr(t, err, ErrCorrupt)
 }

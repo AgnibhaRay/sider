@@ -18,10 +18,53 @@ import (
 	"github.com/AgnibhaRay/sider/v2/internal/vfs"
 )
 
+// A segment starts with a header: magic | database id(u64) | crc(u32) over both.
 const (
 	walMagic      = "SIDRWAL1"
-	walHeaderSize = int64(len(walMagic))
+	walHeaderSize = int64(len(walMagic) + 8 + 4)
+
+	// probeSize is how much room the WAL must have for writes to count as
+	// working again after one has failed.
+	probeSize = 64 << 10
 )
+
+func walHeader(id uint64) []byte {
+	return appendCRC(le.AppendUint64([]byte(walMagic), id), 0)
+}
+
+func decodeWALHeader(raw []byte) (id uint64, ok bool) {
+	b, ok := checkCRC(raw)
+	if !ok || int64(len(raw)) != walHeaderSize || string(b[:len(walMagic)]) != walMagic {
+		return 0, false
+	}
+	return le.Uint64(b[len(walMagic):]), true
+}
+
+// checkOwner fails if any of the segments belongs to a database other than id.
+// It leaves headers that are cut short or damaged to replay.
+func checkOwner(fsys vfs.FS, base string, segs []segment, id uint64) error {
+	for _, s := range segs {
+		if s.size < walHeaderSize {
+			continue
+		}
+		name := segmentName(base, s.num)
+		f, err := fsys.OpenFile(name, os.O_RDONLY, 0)
+		if err != nil {
+			return fmt.Errorf("sider: open WAL: %w", err)
+		}
+		header := make([]byte, walHeaderSize)
+		_, err = io.ReadFull(f, header)
+		f.Close()
+		if err != nil {
+			return fmt.Errorf("sider: read WAL %s: %w", name, err)
+		}
+		if owner, ok := decodeWALHeader(header); ok && owner != id {
+			return corruptf("%s is the log of another database; use another WAL path, "+
+				"or move the old log away if that database is gone", name)
+		}
+	}
+	return nil
+}
 
 // fatalError marks a failure after which the WAL can no longer be trusted to
 // accept writes.
@@ -78,6 +121,7 @@ func listSegments(fsys vfs.FS, base string) ([]segment, error) {
 type wal struct {
 	fs   vfs.FS
 	base string
+	id   uint64 // of the database
 	num  uint64
 	size atomic.Int64
 
@@ -91,11 +135,13 @@ type wal struct {
 // again; if even that cannot be made durable the error is fatal, because
 // recovery only accepts a torn tail in the newest segment and a leftover would
 // demote the one still being appended to.
-func createSegment(fsys vfs.FS, base string, num uint64) (vfs.File, error) {
+//
+// A file that is already there is not ours, or it would have been found at open.
+func createSegment(fsys vfs.FS, base string, num, id uint64) (vfs.File, error) {
 	name := segmentName(base, num)
 	f, err := fsys.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0o600)
 	if err == nil {
-		if _, err = io.WriteString(f, walMagic); err == nil {
+		if _, err = f.Write(walHeader(id)); err == nil {
 			err = f.Sync()
 		}
 		if err == nil {
@@ -107,6 +153,9 @@ func createSegment(fsys vfs.FS, base string, num uint64) (vfs.File, error) {
 		f.Close()
 	}
 	err = fmt.Errorf("create WAL segment: %w", err)
+	if errors.Is(err, fs.ErrExist) {
+		return nil, err
+	}
 	undo := fsys.Remove(name)
 	if errors.Is(undo, fs.ErrNotExist) {
 		return nil, err // never created
@@ -143,6 +192,18 @@ func (w *wal) append(buf []byte) error {
 	return nil
 }
 
+// probe checks that the segment can take probeSize bytes, and removes them
+// again. A crash in between leaves a tail that recovery sets aside.
+func (w *wal) probe() error {
+	_, err := w.file.Write(make([]byte, probeSize))
+	undo := w.file.Truncate(w.size.Load())
+	w.dirty.Store(true) // as in append
+	if undo != nil {
+		return fatalError{fmt.Errorf("rolling back a test of the WAL: %w", undo)}
+	}
+	return err
+}
+
 // sync makes everything appended before the call durable.
 func (w *wal) sync() error {
 	w.mu.Lock()
@@ -169,7 +230,7 @@ func (w *wal) rotate() error {
 	if err := w.syncLocked(); err != nil {
 		return err
 	}
-	f, err := createSegment(w.fs, w.base, w.num+1)
+	f, err := createSegment(w.fs, w.base, w.num+1, w.id)
 	if err != nil {
 		return err
 	}
@@ -188,13 +249,14 @@ func readSegment(f io.Reader, size int64, fn func(firstSeq uint64, ops []op) err
 		return 0, nil
 	}
 	r := bufio.NewReaderSize(f, 256<<10)
-	var header [8]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+	first := make([]byte, walHeaderSize)
+	if _, err := io.ReadFull(r, first); err != nil {
 		return 0, err
 	}
-	if string(header[:]) != walMagic {
+	if _, ok := decodeWALHeader(first); !ok {
 		return 0, nil
 	}
+	var header [recordHeaderSize]byte
 	valid = walHeaderSize
 	var buf []byte
 	var ops []op

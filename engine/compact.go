@@ -107,13 +107,20 @@ func (db *DB) compact(ctx context.Context, all bool) (did bool, err error) {
 			return false, nil
 		}
 	} else {
+		// A table that cannot be read cannot be merged. Only what is newer is
+		// considered, so that new tables do not pile up behind it.
+		from := 0
 		sizes := make([]int64, len(tables))
 		for i, t := range tables {
 			sizes[i] = t.size
+			if t.unreadable.Load() {
+				from = i + 1
+			}
 		}
-		if lo, hi = pickCompaction(sizes); lo == hi {
+		if lo, hi = pickCompaction(sizes[from:]); lo == hi {
 			return false, nil
 		}
+		lo, hi = lo+from, hi+from
 	}
 
 	start := time.Now()
@@ -151,6 +158,14 @@ func (db *DB) mergeTables(ctx context.Context, inputs []*table, oldest bool) err
 	}
 	t, err := db.buildTable(newMergeIter(sources), entries, oldest, poll)
 	if err != nil {
+		for i, source := range sources {
+			if source.err() != nil {
+				bad := inputs[len(inputs)-1-i]
+				bad.unreadable.Store(true)
+				db.log.Error("sider: a table cannot be read and will not be compacted; what it holds may be lost: restore a backup",
+					"path", bad.f.Name(), "err", source.err())
+			}
+		}
 		return err
 	}
 	return db.install(tableChange{remove: inputs, add: t})

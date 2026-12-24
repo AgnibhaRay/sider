@@ -27,7 +27,7 @@ func collectSegment(raw []byte) (ops []op, valid int64, err error) {
 }
 
 func sampleRecords() (raw []byte, ends []int64, ops []op) {
-	raw = []byte(walMagic)
+	raw = walHeader(7)
 	seq := uint64(1)
 	for _, rec := range [][]op{
 		{{key: "a", value: []byte("1")}},
@@ -86,7 +86,7 @@ func TestWALTruncatedOrFlipped(t *testing.T) {
 
 func TestWALHugeLengthsAreNotAllocated(t *testing.T) {
 	// A record whose length field says 4 GiB.
-	raw := append([]byte(walMagic), 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff)
+	raw := append(walHeader(7), 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff)
 	raw = append(raw, make([]byte, 100)...)
 	// A record with a good CRC whose operation count and lengths are absurd.
 	payload := le.AppendUint64(nil, 1)
@@ -95,7 +95,7 @@ func TestWALHugeLengthsAreNotAllocated(t *testing.T) {
 	rec := le.AppendUint32(make([]byte, 4), uint32(len(payload)))
 	rec = append(rec, payload...)
 	le.PutUint32(rec, crc32.Checksum(rec[4:], castagnoli))
-	for _, raw := range [][]byte{raw, append([]byte(walMagic), rec...)} {
+	for _, raw := range [][]byte{raw, append(walHeader(7), rec...)} {
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
 		if ops, valid, err := collectSegment(raw); err != nil || valid != walHeaderSize || len(ops) != 0 {
@@ -112,7 +112,7 @@ func FuzzWAL(f *testing.F) {
 	raw, _, _ := sampleRecords()
 	f.Add(raw)
 	f.Add(raw[:len(raw)-7])
-	f.Add([]byte(walMagic))
+	f.Add(walHeader(7))
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		ops, valid, err := collectSegment(raw)
 		if err != nil {
@@ -372,11 +372,11 @@ func TestBloomFalsePositiveRate(t *testing.T) {
 }
 
 func TestManifestRoundTripAndDamage(t *testing.T) {
-	m := &manifest{nextFile: 9, lastSeq: 77, walSegment: 3, tables: []tableMeta{{8, 100, 5}, {2, 300, 6}}}
+	m := &manifest{id: 5, nextFile: 9, lastSeq: 77, walSegment: 3, tables: []tableMeta{{8, 100, 5}, {2, 300, 6}}}
 	raw := m.encode()
 	got, err := decodeManifest(raw)
 	must(t, err)
-	if got.nextFile != 9 || got.lastSeq != 77 || got.walSegment != 3 || !slices.Equal(got.tables, m.tables) {
+	if got.id != 5 || got.nextFile != 9 || got.lastSeq != 77 || got.walSegment != 3 || !slices.Equal(got.tables, m.tables) {
 		t.Fatalf("got %+v", got)
 	}
 	for i := range raw {

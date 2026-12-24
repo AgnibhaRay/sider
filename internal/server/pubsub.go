@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 )
 
-// outbox is the bounded outbound queue of a subscribed connection. One
-// goroutine (run) writes it to the network, so a publisher never waits for a
-// subscriber's socket.
+// outbox is the bounded outbound queue of a connection that subscribes or does
+// not read its replies at once. One goroutine (run) writes it to the network, so
+// a publisher never waits for a subscriber's socket.
 type outbox struct {
 	abort func() // closes the socket; must not block
 	limit int
@@ -73,12 +73,17 @@ func (o *outbox) add(frame []byte) {
 	o.change.Broadcast()
 }
 
-func (o *outbox) waitForSpace() {
+func (o *outbox) waitForSpace() bool { return o.waitUntil(o.limit / 2) }
+
+// waitUntil waits until at most size bytes are waiting. It returns false if the
+// outbox is closed.
+func (o *outbox) waitUntil(size int) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	for !o.closed && o.size > o.limit/2 {
+	for !o.closed && o.size > size {
 		o.change.Wait()
 	}
+	return !o.closed
 }
 
 // close lets run finish what is queued and return.

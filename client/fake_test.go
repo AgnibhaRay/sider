@@ -217,6 +217,8 @@ func (f *Fake) handle(fc *fakeConn, args []string) {
 		} else {
 			fc.send("+PONG\r\n")
 		}
+	case "ECHO":
+		fc.send(bulk(args[1]))
 	case "GET":
 		fc.send(value(args[1]))
 	case "MGET":

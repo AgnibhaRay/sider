@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/AgnibhaRay/sider/v2/internal/vfs"
 )
@@ -575,4 +576,172 @@ func TestNewDirectoriesAreSynced(t *testing.T) {
 	if len(d.unsynced) != 0 {
 		t.Errorf("names never synced: %v", d.unsynced)
 	}
+}
+
+// After a failed fsync Linux still shows what it did not write, and never writes
+// it. The next process must not append behind that and call it durable.
+func TestRestartAfterFailedSync(t *testing.T) {
+	for _, mode := range []SyncMode{SyncAlways, SyncInterval, SyncNever} {
+		disk := vfs.NewCrashFS()
+		ffs := vfs.NewFaultFS(disk)
+		opts := Options{Dir: "db", FS: ffs, Logger: quiet, Sync: mode, SyncInterval: time.Hour}
+		db := mustOpen(t, opts)
+		fault := ffs.Add(vfs.FaultRule{Op: vfs.OpSync, Path: "sider.wal.*"})
+		for i := range 10 {
+			if err := db.Put(fmt.Sprint("old", i), make([]byte, 5000), 0); mode != SyncAlways {
+				must(t, err)
+			}
+		}
+		if db.Close() == nil {
+			t.Fatalf("mode %d: Close hid the failed sync", mode)
+		}
+		if fault.Fired() == 0 {
+			t.Fatalf("mode %d: no sync failed", mode)
+		}
+
+		disk = disk.Restart()
+		opts.FS, opts.Sync = disk, SyncAlways
+		db = mustOpen(t, opts)
+		for i := range 100 {
+			mustPut(t, db, fmt.Sprint("new", i), "v")
+		}
+		want := dump(t, db)
+		opts.FS = disk.CrashStrict()
+		db = mustOpen(t, opts)
+		if diff := diffMaps(dump(t, db), want); diff != "" {
+			t.Errorf("mode %d: %.200s", mode, diff)
+		}
+	}
+}
+
+// walFiles returns the contents of everything next to a WAL path.
+func walFiles(t *testing.T, walPath string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	for _, name := range glob(t, filepath.Dir(walPath), filepath.Base(walPath)+"*") {
+		raw, err := os.ReadFile(name)
+		must(t, err)
+		files[name] = string(raw)
+	}
+	return files
+}
+
+// refuses checks that Open fails and leaves the WAL alone.
+func refuses(t *testing.T, opts Options) {
+	t.Helper()
+	before := walFiles(t, opts.WALPath)
+	opts.Logger = quiet
+	db, err := Open(opts)
+	if err == nil {
+		db.Close()
+	}
+	wantErr(t, err, ErrCorrupt)
+	if diff := diffMaps(walFiles(t, opts.WALPath), before); diff != "" {
+		t.Fatalf("the refused Open changed the WAL: %.200s", diff)
+	}
+}
+
+// Two databases, running or not, must never share a WAL path, not even while the
+// log of the first is empty.
+func TestWALOfAnotherDatabase(t *testing.T) {
+	for _, running := range []bool{true, false} {
+		for _, empty := range []bool{true, false} {
+			t.Run(fmt.Sprintf("running %v, empty %v", running, empty), func(t *testing.T) {
+				root := t.TempDir()
+				at := func(name string) string { return filepath.Join(root, name) }
+				opts := Options{Dir: at("first"), WALPath: at("sider.wal")}
+				db := mustOpen(t, opts)
+				want := map[string]string{"k": "v"}
+				mustPut(t, db, "k", "v")
+				must(t, db.Checkpoint(bg, at("backup"))) // flushes
+				if !empty {
+					mustPut(t, db, "l", "w")
+					want["l"] = "w"
+				}
+
+				// Used once with its own log, a restored copy refers to a segment too.
+				must(t, os.CopyFS(at("restored"), os.DirFS(at("backup"))))
+				restored := mustOpen(t, Options{Dir: at("restored"), WALPath: at("restored.wal")})
+				mustPut(t, restored, "note", "restored")
+				must(t, restored.Flush(bg))
+				must(t, restored.Close())
+
+				if !running {
+					must(t, db.Close())
+				}
+				for _, dir := range []string{"backup", "restored", "new"} {
+					refuses(t, Options{Dir: at(dir), WALPath: opts.WALPath})
+				}
+				if running {
+					mustPut(t, db, "m", "x")
+					want["m"] = "x"
+					must(t, db.Close())
+				}
+				db = mustOpen(t, opts)
+				wantDump(t, db, want)
+			})
+		}
+	}
+}
+
+// The sequence numbers of a restored copy continue those of the original, so
+// they cannot tell the two logs apart.
+func TestOldWALIsNotReplayedIntoRestoredCopy(t *testing.T) {
+	root := t.TempDir()
+	at := func(name string) string { return filepath.Join(root, name) }
+	db := mustOpen(t, Options{Dir: at("data"), WALPath: at("sider.wal")})
+	for i := range 20 {
+		mustPut(t, db, fmt.Sprint("acct", i), "100")
+	}
+	must(t, db.Checkpoint(bg, at("restored")))
+	if _, err := db.ClearPrefix("acct"); err != nil { // the mistake
+		t.Fatal(err)
+	}
+	must(t, db.Close())
+	db = mustOpen(t, Options{Dir: at("restored"), WALPath: at("restored.wal")})
+	mustPut(t, db, "note", "ok")
+	want := dump(t, db)
+	must(t, db.Flush(bg))
+	must(t, db.Close())
+	refuses(t, Options{Dir: at("restored"), WALPath: at("sider.wal")})
+	wantDump(t, mustOpen(t, Options{Dir: at("restored"), WALPath: at("restored.wal")}), want)
+}
+
+// A segment cut off while it was being created has no owner. If this database
+// has never tried to create one, it is not ours.
+func TestTornSegmentOfAnotherDatabase(t *testing.T) {
+	root := t.TempDir()
+	opts := Options{Dir: filepath.Join(root, "db"), WALPath: filepath.Join(root, "sider.wal")}
+	must(t, os.WriteFile(opts.WALPath+".000001", []byte("SID"), 0o600))
+	refuses(t, opts)
+}
+
+// Each copy of a backup becomes a database of its own.
+func TestCopiesOfABackupDiffer(t *testing.T) {
+	root := t.TempDir()
+	at := func(name string) string { return filepath.Join(root, name) }
+	db := mustOpen(t, Options{Dir: at("data")})
+	mustPut(t, db, "k", "v")
+	must(t, db.Checkpoint(bg, at("one")))
+	must(t, os.CopyFS(at("two"), os.DirFS(at("one"))))
+	one := mustOpen(t, Options{Dir: at("one"), WALPath: at("sider.wal")})
+	must(t, one.Close())
+	refuses(t, Options{Dir: at("two"), WALPath: at("sider.wal")})
+}
+
+// A segment that appears where ours should go belongs to someone else and must
+// not be deleted.
+func TestForeignSegmentInTheWay(t *testing.T) {
+	db := mustOpen(t, Options{Dir: t.TempDir()})
+	mustPut(t, db, "k", "v")
+	foreign := filepath.Join(db.opts.Dir, "sider.wal.000002")
+	must(t, os.WriteFile(foreign, []byte("not ours"), 0o600))
+	wantErr(t, db.Flush(bg), ErrStorage)
+	if raw, err := os.ReadFile(foreign); err != nil || string(raw) != "not ours" {
+		t.Fatalf("foreign segment: %q, %v", raw, err)
+	}
+	mustPut(t, db, "l", "w")
+	wantDump(t, db, map[string]string{"k": "v", "l": "w"})
+	must(t, os.Remove(foreign))
+	must(t, db.Flush(bg))
 }

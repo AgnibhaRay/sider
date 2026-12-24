@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -247,6 +249,14 @@ func (f *fakeStore) Count(prefix string) (int, error) {
 }
 
 func (f *fakeStore) Compact(ctx context.Context) error { return f.begin("compact") }
+
+// Checkpoint has written part of the copy by the time the hook runs.
+func (f *fakeStore) Checkpoint(ctx context.Context, dir string) error {
+	if err := errors.Join(os.Mkdir(dir, 0o700), os.WriteFile(filepath.Join(dir, "1.sst"), nil, 0o600)); err != nil {
+		return err
+	}
+	return errors.Join(f.begin("checkpoint"), ctx.Err())
+}
 
 func (f *fakeStore) Health() error {
 	f.mu.Lock()

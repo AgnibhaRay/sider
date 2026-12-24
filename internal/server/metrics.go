@@ -40,6 +40,7 @@ type serverStats struct {
 	connections  atomic.Uint64
 	rejected     atomic.Uint64
 	lastReject   atomic.Int64
+	stuckClients atomic.Uint64
 	authFailures atomic.Uint64
 	panics       atomic.Uint64
 }
@@ -123,7 +124,7 @@ func (s *Server) writeMetrics(out io.Writer) error {
 	if s.store.Health() != nil {
 		readOnly = 1
 	}
-	gauge("read_only", "1 if the engine has stopped accepting writes.", readOnly)
+	gauge("read_only", "1 while the engine refuses writes.", readOnly)
 
 	gauge("memtable_entries", "Entries in the active memtable.", e.MemtableEntries)
 	gauge("memtable_bytes", "Bytes in the active memtable.", e.MemtableBytes)
@@ -139,15 +140,23 @@ func (s *Server) writeMetrics(out io.Writer) error {
 	counter("flush_failures_total", "Failed memtable flushes.", e.FlushFailures)
 	counter("compactions_total", "Completed compactions.", e.Compactions)
 	counter("compaction_failures_total", "Failed compactions.", e.CompactionFailures)
+	gauge("unreadable_tables", "Damaged tables that compaction has to leave alone.", e.UnreadableTables)
+	counter("write_failures_total", "Writes refused because of a storage failure.", e.WriteFailures)
 	counter("bloom_checks_total", "Bloom filter lookups.", e.BloomChecks)
 	counter("bloom_skips_total", "Table reads avoided by a Bloom filter.", e.BloomSkips)
 	gauge("recovered_records", "WAL records replayed at startup.", e.RecoveredRecords)
 	gauge("recovery_dropped_bytes", "Bytes of damaged WAL tail set aside at startup.", e.RecoveryDropped)
 
+	if b := s.cfg.Backups; b != nil {
+		gauge("backup_last_success_timestamp_seconds", "Unix time of the last successful backup; 0 if none since the server started.", b.lastSuccess.Load())
+		counter("backup_failures_total", "Failed backups.", b.failures.Load())
+	}
+
 	channels, subscriptions := s.broker.counts()
 	gauge("connected_clients", "Open TCP connections.", st.clients.Load())
 	counter("connections_total", "TCP connections accepted.", st.connections.Load())
-	counter("connections_rejected_total", "Connections refused because of the client limit.", st.rejected.Load())
+	counter("connections_rejected_total", "Connections refused, or cut before authenticating, because of the client limit.", st.rejected.Load())
+	counter("stuck_clients_dropped_total", "Connections closed because the client did not read its replies.", st.stuckClients.Load())
 	counter("auth_failures_total", "Rejected tokens.", st.authFailures.Load())
 	counter("panics_total", "Panics recovered while serving clients.", st.panics.Load())
 	gauge("monitor_viewers", "Clients watching the command stream.", s.hub.viewers.Load())

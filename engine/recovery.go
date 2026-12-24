@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,16 @@ func (db *DB) recover() error {
 	if err != nil {
 		return err
 	}
+	if fresh && len(legacy.tables) == 0 {
+		// The container image of 2.1 kept its tables where the directories of this
+		// version now go. Starting empty would look as if the data were gone.
+		for _, d := range []string{filepath.Dir(dir), filepath.Dir(walPath)} {
+			if found, err := findLegacy(db.fs, d, walPath); err == nil && len(found.tables) > 0 {
+				return fmt.Errorf("sider: there is no database in %s, but %s holds tables of Sider 2.1 or earlier; "+
+					"move all of them into %s to convert them, or use another directory", dir, d, dir)
+			}
+		}
+	}
 	files, err := listTables(db.fs, dir)
 	if err != nil {
 		return err
@@ -58,13 +69,17 @@ func (db *DB) recover() error {
 		return corruptf("%s holds tables but no %s", dir, manifestName)
 	}
 	if m.walSegment == 0 {
-		// Interrupted creation can leave an empty segment, but nothing more.
+		// Interrupted creation can leave an empty segment, but nothing more, and
+		// only after the id was stored.
 		for _, s := range segs {
-			if s.size > walHeaderSize {
-				return corruptf("%s holds data but %s does not refer to it; it may belong to another database",
+			if m.id == 0 || s.size > walHeaderSize {
+				return corruptf("%s exists but %s does not refer to it; it may be the log of another database",
 					segmentName(walPath, s.num), filepath.Join(dir, manifestName))
 			}
 		}
+	}
+	if err := checkOwner(db.fs, walPath, segs, m.id); err != nil {
+		return err
 	}
 	if fresh && !legacy.empty() {
 		if err := db.convertLegacy(legacy, m); err != nil {
@@ -78,14 +93,25 @@ func (db *DB) recover() error {
 	}
 	db.lastSeq = m.lastSeq
 	db.state.Store(&readState{mem: newMemtable(), tables: newTableSet(tables)})
-	db.wal = &wal{fs: db.fs, base: walPath}
+	if m.id == 0 {
+		// Stored before the first segment exists, so that one found later without
+		// it is known to be foreign.
+		for m.id == 0 {
+			m.id = rand.Uint64()
+		}
+		m.nextFile = db.nextFile
+		if _, err := writeManifest(db.fs, dir, m); err != nil {
+			return fmt.Errorf("sider: %w", err)
+		}
+	}
+	db.wal = &wal{fs: db.fs, base: walPath, id: m.id}
 
 	if m.walSegment == 0 {
 		num := uint64(1)
 		if len(segs) > 0 {
 			num = segs[len(segs)-1].num + 1
 		}
-		if db.wal.file, err = createSegment(db.fs, walPath, num); err != nil {
+		if db.wal.file, err = createSegment(db.fs, walPath, num, m.id); err != nil {
 			return fmt.Errorf("sider: %w", err)
 		}
 		db.wal.num = num
@@ -256,10 +282,12 @@ func (db *DB) resume(name string, valid, size int64) error {
 	}
 	db.wal.file = f
 	if valid < walHeaderSize {
-		if _, err := io.WriteString(f, walMagic); err != nil {
+		if _, err := f.Write(walHeader(db.wal.id)); err != nil {
 			return fmt.Errorf("sider: write WAL header: %w", err)
 		}
 		valid = walHeaderSize
+	} else if err := rewrite(db.fs, name, valid); err != nil {
+		return fmt.Errorf("sider: rewrite WAL: %w", err)
 	}
 	// The previous process may have died between writing and syncing; reads are
 	// about to serve what it wrote.
@@ -268,4 +296,23 @@ func (db *DB) resume(name string, valid, size int64) error {
 	}
 	db.wal.size.Store(valid)
 	return nil
+}
+
+// rewrite writes the first size bytes of a file over themselves. If a sync failed
+// earlier, the kernel may have dropped the unwritten pages from its list while
+// still showing them to readers. No later sync would write them, and what is
+// appended after them would be lost behind the hole. Writing them again makes the
+// next sync cover them.
+func rewrite(fsys vfs.FS, name string, size int64) error {
+	src, err := fsys.OpenFile(name, os.O_RDONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := fsys.OpenFile(name, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, io.NewSectionReader(src, 0, size))
+	return errors.Join(err, dst.Close())
 }

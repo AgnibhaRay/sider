@@ -99,6 +99,8 @@ type Stats struct {
 	FlushFailures      uint64
 	Compactions        uint64
 	CompactionFailures uint64
+	UnreadableTables   int    // found damaged by a compaction; left as they are
+	WriteFailures      uint64 // writes refused because of a storage failure
 	BloomChecks        uint64
 	BloomSkips         uint64
 	RecoveredRecords   uint64

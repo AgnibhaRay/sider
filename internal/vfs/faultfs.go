@@ -49,7 +49,8 @@ type FaultRule struct {
 }
 
 // FaultFS passes operations to another FS and makes the ones selected by its
-// rules fail. MkdirAll, ReadDir, Stat, Lock and Close never fail by rule. It is
+// rules fail. On a CrashFS a failed File.Sync also has the effect it has on
+// Linux: see crashFile.loseWrites. MkdirAll, ReadDir, Stat, Lock and Close never fail by rule. It is
 // safe for concurrent use.
 type FaultFS struct {
 	inner FS
@@ -212,7 +213,20 @@ type faultFile struct {
 	name string
 }
 
-func (f *faultFile) Sync() error { return f.fs.run(f.File.Sync, OpSync, f.name) }
+func (f *faultFile) Sync() error {
+	r := f.fs.check(OpSync, f.name)
+	if r == nil {
+		return f.File.Sync()
+	}
+	if r.After {
+		if err := f.File.Sync(); err != nil {
+			return err
+		}
+	} else if file, ok := f.File.(interface{ loseWrites() }); ok {
+		file.loseWrites()
+	}
+	return r.error(f.name)
+}
 
 func (f *faultFile) Truncate(size int64) error {
 	return f.fs.run(func() error { return f.File.Truncate(size) }, OpTruncate, f.name)
