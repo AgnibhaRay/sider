@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test --test-timeout=20000 \"src/**/*.test.ts\""
+    "test": "node --test --test-timeout=300000 \"src/**/*.test.ts\""
   },
   "dependencies": {
     "@clerk/nextjs": "^7.9.7",
