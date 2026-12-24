@@ -547,9 +547,8 @@ func TestRandomCancellationNeverMixesReplies(t *testing.T) {
 	}
 	wg.Wait()
 	t.Logf("%d ok, %d cancelled", ok.Load(), cancelled.Load())
-	if len(c.slots) != 0 {
-		t.Fatalf("%d pool slots leaked", len(c.slots))
-	}
+	// A dial goes on without the caller that gave up on it, and keeps its slot.
+	eventually(t, "every pool slot is free", func() bool { return len(c.slots) == 0 })
 	if got := must[[]byte](t)(c.Get(ctx, "k5")); string(got) != "v5" {
 		t.Fatalf("k5 = %q", got)
 	}
