@@ -1,0 +1,23 @@
+# SIDER_AUTH_TOKEN=$(openssl rand -hex 32) docker compose up -d
+#
+# Coming from an image of Sider 2.1 or earlier: see the top of the Dockerfile.
+services:
+  sider:
+    build: .
+    image: sider:latest
+    environment:
+      SIDER_AUTH_TOKEN: ${SIDER_AUTH_TOKEN:?set SIDER_AUTH_TOKEN to a long random string}
+    ports:
+      # Reachable from this machine only. Traffic is not encrypted, so to serve
+      # others enable TLS or use a private network.
+      - "127.0.0.1:4000:4000" # clients: RESP and line protocol
+      - "127.0.0.1:4001:4001" # HTTP: /health, /ready, /metrics, /api
+    volumes:
+      - sider-data:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  sider-data:

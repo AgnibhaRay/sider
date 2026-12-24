@@ -1,0 +1,8 @@
+# Only what the Dockerfile copies.
+*
+!go.mod
+!main.go
+!engine
+!internal
+**/*_test.go
+**/testdata
