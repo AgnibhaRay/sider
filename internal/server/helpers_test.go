@@ -406,8 +406,10 @@ func (c *client) reply() string {
 			return "nil"
 		}
 		buf := make([]byte, n+2)
-		if _, err := io.ReadFull(c.r, buf); err != nil || string(buf[n:]) != "\r\n" {
-			c.t.Fatalf("bad bulk string %q: %v", buf, err)
+		if got, err := io.ReadFull(c.r, buf); err != nil {
+			c.t.Fatalf("read: %v after %d of %d bytes of a bulk string", err, got, len(buf))
+		} else if string(buf[n:]) != "\r\n" {
+			c.t.Fatalf("bulk string of %d bytes %.50q... ends with %q", n, buf, buf[n:])
 		}
 		return strconv.Quote(string(buf[:n]))
 	case '*':

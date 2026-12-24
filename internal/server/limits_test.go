@@ -161,6 +161,7 @@ func TestClientsMaySendWholePipelinesBeforeReading(t *testing.T) {
 		ts := startServer(t, newFakeStore(), cfg)
 		connect := func() *client {
 			c := dial(t, ts.tcp)
+			c.SetDeadline(time.Now().Add(time.Minute)) // this is a lot for a slow machine
 			if secure {
 				c.Conn = tls.Client(c.Conn, clientTLS)
 				c.r.Reset(c.Conn)
