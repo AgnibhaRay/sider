@@ -9,7 +9,6 @@ const HERO_STATS = [
 export function HeroSection() {
   return (
     <section
-      id="top"
       className="w-full h-full min-h-[calc(100vh-3.5rem)] bg-[#c4c3b6] flex flex-col justify-between overflow-hidden pt-10 sm:pt-12 select-none relative"
     >
       {/* Center Cluster */}

@@ -8,7 +8,7 @@ export default function Image() {
   return renderCard({
     site: "Sider Cloud",
     tag: "Public alpha",
-    headline: ["Move at wire-speed.", "Durable before every OK."],
+    headline: ["Hosted key-value.", "Durable before every OK."],
     body: "Managed Sider databases, each in its own process with its own log, tables and token.",
     facts: [
       { label: "Clients", value: "Redis clients, Go, Python" },

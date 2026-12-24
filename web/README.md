@@ -22,7 +22,7 @@ Use `localhost`, not `127.0.0.1`: with `next start -H 127.0.0.1` Clerk's middlew
 | Command | Does |
 | --- | --- |
 | `npm run lint` | ESLint |
-| `npm test` | Tests of the Cloud gateway, with Node's test runner (22.18 or newer) |
+| `npm test` | Tests, with Node's test runner (22.18 or newer). One runs a blueprint against a Sider built from this repository, so it needs Go |
 | `npm run build` | Production build and type check |
 
 ## The console

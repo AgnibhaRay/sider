@@ -39,7 +39,7 @@ export function BenchmarkSection({ run = benchmarks }: { run?: BenchmarkRun }) {
         lede={
           measured
             ? `Sider ${run.siderVersion} on ${run.machine}, measured on ${run.measuredAt}.`
-            : "No results are published yet. Run the study on your own hardware; it takes about a minute per server."
+            : "No results are published yet. Run the study on your own hardware; it takes one to a few minutes per server, depending on how fast the disk syncs."
         }
       />
 

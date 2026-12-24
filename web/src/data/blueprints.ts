@@ -186,7 +186,7 @@ A Go package that answers \`Enabled(name)\` from memory and follows changes made
 - The key \`flag:<name>\` is the truth. Pub/sub is only a hint: delivery is at most once.
 - Reload all flags on \`KindResync\`, which arrives after connecting and after every interruption.
 - While the subscription is down, keep the last known values.
-- A missing flag is off.
+- A missing flag is off, also when its key was deleted while the subscription was down.
 
 ## flags.go
 Run \`go get github.com/AgnibhaRay/sider/v2\`.
@@ -230,26 +230,40 @@ func (f *Flags) Set(ctx context.Context, name string, on bool) error {
 	return err
 }
 
-func (f *Flags) load(ctx context.Context, name string) error {
+func (f *Flags) read(ctx context.Context, name string) (bool, error) {
 	value, err := f.kv.Get(ctx, "flag:"+name)
 	if err != nil && !errors.Is(err, client.ErrNil) {
+		return false, err
+	}
+	return string(value) == "on", nil
+}
+
+func (f *Flags) load(ctx context.Context, name string) error {
+	on, err := f.read(ctx, name)
+	if err != nil {
 		return err
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.on[name] = string(value) == "on"
+	f.on[name] = on
 	return nil
 }
 
+// loadAll replaces the whole map, so that a flag whose key is gone turns off.
 func (f *Flags) loadAll(ctx context.Context) error {
+	all := map[string]bool{}
 	for key, err := range f.kv.Scan(ctx, "flag:") {
 		if err != nil {
 			return err
 		}
-		if err := f.load(ctx, strings.TrimPrefix(key, "flag:")); err != nil {
+		name := strings.TrimPrefix(key, "flag:")
+		if all[name], err = f.read(ctx, name); err != nil {
 			return err
 		}
 	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.on = all
 	return nil
 }
 

@@ -381,14 +381,6 @@ body {
     transition-duration: 0.01ms !important;
     transition-delay: 0s !important;
   }
-  .reveal {
-    opacity: 1 !important;
-    transform: none !important;
-    translate: none !important;
-    scale: none !important;
-    rotate: none !important;
-    filter: none !important;
-  }
 }
 
 @keyframes marquee {
