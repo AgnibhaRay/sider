@@ -1,11 +1,9 @@
-"use client";
-
 import React from "react";
 
 const HERO_STATS = [
-  { value: "125K", unit: "ops/s", label: "Durable writes" },
-  { value: "<1", unit: "ms", label: "P99 read latency" },
-  { value: "82", unit: "ms", label: "Crash recovery" },
+  { value: "0", unit: "deps", label: "Go standard library" },
+  { value: "fsync", unit: "", label: "Before every OK" },
+  { value: "RESP2", unit: "", label: "Redis clients connect" },
 ];
 
 export function HeroSection() {
@@ -19,7 +17,7 @@ export function HeroSection() {
         {/* Eyebrow */}
         <div className="inline-flex items-center gap-2 mb-6 px-3 py-1 rounded-full border border-black/15 text-[11px] uppercase tracking-[0.12em] text-[#595855]">
           <span className="w-1.5 h-1.5 rounded-full bg-[#000000]" />
-          SiderDB v2.0 &middot; <span className="hidden sm:inline">Open-source </span>LSM engine in Go
+          SiderDB v2 &middot; <span className="hidden sm:inline">Open-source </span>LSM engine in Go
         </div>
 
         {/* Headline: Davinci serif with italic 'on' */}
@@ -28,28 +26,30 @@ export function HeroSection() {
         </h1>
 
         <p className="mt-5 max-w-xl text-[15px] sm:text-[16px] leading-relaxed text-[#3d3c3a] text-pretty">
-          A zero-dependency key-value store with a synchronous write-ahead log, Bloom-indexed
+          A zero-dependency key-value store with a synchronous write-ahead log, Bloom-filtered
           SSTables and a built-in pub/sub broker. One static binary.
         </p>
 
         {/* Stat Trio: hairline-separated figures */}
         <dl className="mt-8 grid grid-cols-3 w-full max-w-lg border-y border-black/15">
           {HERO_STATS.map((s, i) => (
-            <div key={s.label} className={`py-3 sm:py-4 ${i > 0 ? "border-l border-black/15" : ""}`}>
-              <dd className="font-davinci text-[26px] sm:text-[32px] leading-none text-[#000000]">
-                {s.value}
-                <span className="font-grotesk text-[11px] sm:text-[12px] ml-1 text-[#595855] tracking-normal">
-                  {s.unit}
-                </span>
-              </dd>
+            <div key={s.label} className={`flex flex-col-reverse justify-end py-3 sm:py-4 ${i > 0 ? "border-l border-black/15" : ""}`}>
               <dt className="mt-1.5 text-[10px] sm:text-[11px] uppercase tracking-[0.1em] text-[#595855]">
                 {s.label}
               </dt>
+              <dd className="font-davinci text-[24px] sm:text-[32px] leading-none text-[#000000]">
+                {s.value}
+                {s.unit && (
+                  <span className="font-grotesk text-[11px] sm:text-[12px] ml-1 text-[#595855] tracking-normal">
+                    {s.unit}
+                  </span>
+                )}
+              </dd>
             </div>
           ))}
         </dl>
 
-        {/* Action Buttons: Cloud primary, live CLI secondary, source tertiary */}
+        {/* Action Buttons: Cloud primary, CLI simulation secondary, source tertiary */}
         <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
           <a
             href="https://sider-cloud.vercel.app"
@@ -65,7 +65,7 @@ export function HeroSection() {
             className="inline-flex items-center gap-2 border border-[#000000] text-[#000000] px-5 py-2.5 rounded-full text-[13px] hover:bg-[#000000] hover:text-[#ffffff] transition-colors"
           >
             <span className="font-mono text-[12px]" aria-hidden="true">&gt;_</span>
-            Open the live CLI
+            Try the CLI simulation
           </a>
 
           <a

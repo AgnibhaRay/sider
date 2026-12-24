@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { clerkEnabled } from "@/lib/clerk";
 import { ClerkProvider } from "@clerk/nextjs";
 import { dark } from "@clerk/themes";
 
@@ -9,12 +10,9 @@ interface AuthProviderProps {
 }
 
 export function AuthProvider({ children }: AuthProviderProps) {
-  const publishableKey = process.env.NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY;
-
-  if (publishableKey && publishableKey.startsWith("pk_")) {
+  if (clerkEnabled) {
     return (
       <ClerkProvider
-        publishableKey={publishableKey}
         appearance={{
           theme: dark,
           variables: {
@@ -38,6 +36,7 @@ export function AuthProvider({ children }: AuthProviderProps) {
             formFieldInput:
               "rounded-[10px] border border-[#58595b] bg-[#0e0e0e] text-[#ffffff] focus:border-[#405bff]",
             footerActionLink: "text-[#7084ff] font-medium hover:underline",
+            providerIcon__github: "invert",
             userButtonAvatarBox: "w-8 h-8 rounded-full border border-[#405bff]/50 shadow-[0_0_10px_rgba(64,91,255,0.3)]",
             userButtonPopoverCard: "bg-[#191919] border border-[#414042] rounded-[20px] shadow-[0_0_30px_rgba(0,0,0,0.8)]"
           }

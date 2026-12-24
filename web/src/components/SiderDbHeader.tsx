@@ -5,7 +5,7 @@ import { SiderLogo } from "./SiderLogo";
 
 const NAV_LINKS = [
   { id: "engine", label: "Engine" },
-  { id: "interactive-terminal", label: "Live CLI" },
+  { id: "interactive-terminal", label: "CLI" },
   { id: "benchmarks", label: "Benchmarks" },
   { id: "architecture", label: "Architecture" },
 ];
@@ -42,14 +42,9 @@ export function SiderDbHeader() {
       }`}
     >
       {/* Brand Identity — Bespoke Sider SVG Logo */}
-      <a href="#top" className="flex items-center gap-2.5 shrink-0" aria-label="Sider Home">
+      <a href="#top" className="flex items-center gap-2.5 shrink-0" aria-label="Sider home">
         <SiderLogo size={isFloating ? 26 : 30} inverted={isFloating} />
         <span className="text-[13px] uppercase font-medium tracking-[0.12em]">Sider</span>
-        {isFloating && (
-          <span className="hidden lg:inline-block text-[9px] font-mono uppercase bg-[#405bff]/20 text-[#a3b1ff] border border-[#405bff]/40 px-2 py-0.5 rounded-full ml-1">
-            ind-tbn-1
-          </span>
-        )}
       </a>
 
       {/* Folio Navigation */}

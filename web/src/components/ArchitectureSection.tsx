@@ -1,98 +1,37 @@
 "use client";
 
 import React, { useState } from "react";
-import { ThreeArchitectureVisualizer } from "./ThreeArchitectureVisualizer";
+import { BUILD_FROM_SOURCE, DOCKER, go, java, python, redisCli } from "@/data/snippets";
+import { ArchitectureVisualizer } from "./ArchitectureVisualizer";
+import { CodeBlock } from "./CodeBlock";
 import { SectionHeader } from "./SectionHeader";
 
 const TIERS = [
   {
     tier: "Tier 01 · Memory",
-    title: "SkipList MemTable",
-    body: "Probabilistic multi-level linked list maintaining sorted keys in RAM. Provides O(log N) search and insertion without lock contention or expensive tree rebalancing.",
-    spec: "Concurrency: mutex-protected",
+    title: "Skip List MemTable",
+    body: "A sorted, multi-level linked list in RAM that holds the newest writes. Search and insertion take O(log n) steps on average, and readers never wait for the writer.",
+    spec: "One writer, any number of readers",
   },
   {
     tier: "Tier 02 · Logging",
-    title: "Binary Write-Ahead Log",
-    body: "Append-only binary log with 8-byte TTL timestamps and CRC integrity checks. Instant crash recovery replays committed transactions into RAM in sub-100ms.",
-    spec: "Integrity: zero-loss replay",
+    title: "Write-Ahead Log",
+    body: "Every write is appended to the log and synced to disk before it is acknowledged. After a crash the log is replayed. Concurrent writers share one sync.",
+    spec: "CRC32C on every record",
   },
   {
     tier: "Tier 03 · Persistence",
     title: "Bloom SSTables",
-    body: "Immutable disk tables with sparse index blocks and FNV-1a BitSets. Reads query the Bloom filter first, bypassing physical disk I/O when a key does not exist.",
-    spec: "Efficiency: 90%+ disk skip",
+    body: "Immutable sorted files made of small checksummed blocks. A Bloom filter in memory rules most tables out, and an index finds the one block that can hold the key.",
+    spec: "16 KiB blocks · 10 filter bits per key",
   },
 ];
 
-const DRIVERS = {
-  cli: {
-    label: "Sider CLI",
-    code: `# 1. Compile Sider single static binary
-$ go build -o sider main.go
-
-# 2. Start the database engine on :4000
-$ ./sider --port 4000
-
-# 3. Connect interactive Sider CLI
-$ sider-cli --host 127.0.0.1 --port 4000`,
-  },
-  java: {
-    label: "Java",
-    code: `// Production Java / Spring Boot Driver
-try (SiderClient client = new SiderClient("localhost", 4000)) {
-  client.putex("session:user:42", 3600, "auth_token_99");
-  long ttl = client.ttl("session:user:42");
-  System.out.println("Session remaining seconds: " + ttl);
-  client.publish("audit:channel", "User 42 logged in");
-}`,
-  },
-  python: {
-    label: "Python",
-    code: `# Production Python Driver (py-driver.py)
-import sider
-
-client = sider.Client(host="127.0.0.1", port=4000)
-client.put("price:btc", "98450.20")
-val = client.get("price:btc")
-print(f"BTC Price: {val}")`,
-  },
-  docker: {
-    label: "Docker",
-    code: `# Pull and run Sider v2 with persistent data mount
-$ docker run -d -p 4000:4000 -v $(pwd)/data:/root/data --name sider-db sider:latest
-
-# Verify health & interactive netcat connection
-$ nc localhost 4000`,
-  },
-};
-
-type DriverId = keyof typeof DRIVERS;
-
-const isComment = (line: string) => line.startsWith("#") || line.startsWith("//");
+const LOCAL = { host: "localhost", port: 4000 };
+const SNIPPETS = [BUILD_FROM_SOURCE, redisCli(LOCAL), go(LOCAL), python(LOCAL), java(LOCAL), DOCKER];
 
 export function ArchitectureSection() {
-  const [activeDriver, setActiveDriver] = useState<DriverId>("cli");
-  const [copied, setCopied] = useState(false);
-
-  const code = DRIVERS[activeDriver].code;
-
-  const handleCopy = async () => {
-    // Copy runnable lines only: drop comments and the shell prompt
-    const runnable = code
-      .split("\n")
-      .filter((l) => !isComment(l))
-      .map((l) => l.replace(/^\$ /, ""))
-      .join("\n")
-      .trim();
-    try {
-      await navigator.clipboard.writeText(runnable);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // Clipboard unavailable (insecure context); leave the button as-is
-    }
-  };
+  const [snippet, setSnippet] = useState(SNIPPETS[0]);
 
   return (
     <section
@@ -103,12 +42,12 @@ export function ArchitectureSection() {
         folio="05"
         label="System Architecture"
         title="ANATOMY OF SIDER"
-        lede="Interactive 3D exploration of the Log-Structured Merge pipeline. Inspect live write, read, compaction, and pub/sub flows across memory and persistent disk tiers."
+        lede="An interactive diagram of the log-structured merge pipeline. Follow writes, reads, compaction and pub/sub through memory and disk."
       />
 
-      {/* 3D Interactive Three.js Architecture Visualizer */}
+      {/* 3D diagram */}
       <div className="w-full max-w-6xl mx-auto mb-16 sm:mb-20">
-        <ThreeArchitectureVisualizer />
+        <ArchitectureVisualizer />
       </div>
 
       {/* Grid of 3 Architectural Folio Cards */}
@@ -131,47 +70,25 @@ export function ArchitectureSection() {
       {/* Driver Integration Folio Plate */}
       <div className="w-full max-w-4xl mx-auto bg-[#e7e5e4] rounded-[12px] border border-[#dfdcd5] overflow-hidden">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-5 sm:px-6 py-4 border-b border-[#dfdcd5]">
-          <div className="text-[11px] uppercase tracking-[0.12em] font-medium">Client Drivers &amp; Deployment</div>
+          <h3 className="text-[11px] uppercase tracking-[0.12em] font-medium">Run it and connect</h3>
           <div className="flex p-1 rounded-full bg-black/[0.06] border border-black/10 overflow-x-auto no-scrollbar self-start sm:self-auto">
-            {(Object.keys(DRIVERS) as DriverId[]).map((id) => (
+            {SNIPPETS.map((s) => (
               <button
-                key={id}
-                onClick={() => setActiveDriver(id)}
+                key={s.id}
+                type="button"
+                aria-pressed={snippet === s}
+                onClick={() => setSnippet(s)}
                 className={`whitespace-nowrap text-[12px] px-3 py-1.5 rounded-full transition-colors ${
-                  activeDriver === id ? "bg-[#000000] text-[#ffffff]" : "text-[#595855] hover:text-[#000000]"
+                  snippet === s ? "bg-[#000000] text-[#ffffff]" : "text-[#595855] hover:text-[#000000]"
                 }`}
               >
-                {DRIVERS[id].label}
+                {s.label}
               </button>
             ))}
           </div>
         </div>
 
-        {/* Code Frame */}
-        <div className="relative bg-[#0a0a0a] text-[#ffffff]">
-          <button
-            onClick={handleCopy}
-            className="absolute top-3 right-3 text-[11px] font-mono px-2.5 py-1 rounded-full border border-white/15 text-[#a7a9ac] hover:text-[#ffffff] hover:border-white/40 transition-colors bg-[#0a0a0a]"
-          >
-            {copied ? "Copied ✓" : "Copy"}
-          </button>
-          <pre className="p-5 sm:p-6 pr-20 font-mono text-[12px] sm:text-[13px] leading-relaxed overflow-x-auto select-text">
-            {code.split("\n").map((line, i) => (
-              <div key={i} className="min-h-[1.6em]">
-                {isComment(line) ? (
-                  <span className="text-[#6d6c68]">{line}</span>
-                ) : line.startsWith("$ ") ? (
-                  <>
-                    <span className="text-[#7084ff]">$ </span>
-                    {line.slice(2)}
-                  </>
-                ) : (
-                  line
-                )}
-              </div>
-            ))}
-          </pre>
-        </div>
+        <CodeBlock code={snippet.code} className="bg-[#0a0a0a]" />
       </div>
     </section>
   );

@@ -1,9 +1,11 @@
 "use client";
 
 import React, { useEffect, useState, useRef } from "react";
+import { useMediaQuery } from "@/lib/motion";
 
 export function CustomCursor() {
-  const [mounted, setMounted] = useState(false);
+  // Only for mice and trackpads, and only for readers who accept motion
+  const enabled = useMediaQuery("(pointer: fine) and (prefers-reduced-motion: no-preference)");
   const [visible, setVisible] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
   const [isPressed, setIsPressed] = useState(false);
@@ -21,11 +23,8 @@ export function CustomCursor() {
   const isHoveredRef = useRef(false);
 
   useEffect(() => {
-    // Only enable custom cursor for fine pointer devices (mice, trackpads)
-    const isFinePointer = window.matchMedia("(pointer: fine)").matches;
-    if (!isFinePointer) return;
+    if (!enabled) return;
 
-    setMounted(true);
     document.documentElement.classList.add("custom-cursor-active");
 
     const render = () => {
@@ -126,9 +125,9 @@ export function CustomCursor() {
       document.removeEventListener("mouseleave", onMouseLeave);
       document.documentElement.classList.remove("custom-cursor-active");
     };
-  }, []);
+  }, [enabled]);
 
-  if (!mounted) return null;
+  if (!enabled) return null;
 
   return (
     <div

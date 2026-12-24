@@ -2,6 +2,8 @@
 
 import React, { useEffect, useRef } from "react";
 import * as THREE from "three";
+import { prefersReducedMotion } from "@/lib/motion";
+import { createRenderer, disposeScene, runWhileVisible } from "@/lib/webgl";
 
 export function ThreeDarkCanvas() {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -10,25 +12,14 @@ export function ThreeDarkCanvas() {
     const container = containerRef.current;
     if (!container) return;
 
-    let width = container.clientWidth;
-    let height = container.clientHeight;
-    let isVisible = true;
-    let animId: number | null = null;
+    const renderer = createRenderer(container, { alpha: true });
+    if (!renderer) return;
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(50, width / height, 0.1, 100);
+    const camera = new THREE.PerspectiveCamera(50, container.clientWidth / container.clientHeight, 0.1, 100);
     camera.position.z = 8;
 
-    const renderer = new THREE.WebGLRenderer({
-      alpha: true,
-      antialias: false,
-      powerPreference: "low-power",
-    });
-    renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.25));
-    container.appendChild(renderer.domElement);
-
-    // Optimized constellation (40 nodes for high performance & minimal RAM)
+    // Every pair of nodes is compared on each frame, so keep the count small
     const nodeCount = 40;
     const positions = new Float32Array(nodeCount * 3);
     const colors = new Float32Array(nodeCount * 3);
@@ -94,16 +85,10 @@ export function ThreeDarkCanvas() {
     };
     window.addEventListener("mousemove", handleMouseMove, { passive: true });
 
-    const clock = new THREE.Clock();
+    let elapsed = 0;
 
-    const animate = () => {
-      if (!isVisible) {
-        animId = null;
-        return;
-      }
-
-      animId = requestAnimationFrame(animate);
-      const elapsed = clock.getElapsedTime();
+    const draw = (delta: number) => {
+      elapsed += delta;
 
       const posAttr = nodeGeo.attributes.position as THREE.BufferAttribute;
       const posArray = posAttr.array as Float32Array;
@@ -154,45 +139,24 @@ export function ThreeDarkCanvas() {
       renderer.render(scene, camera);
     };
 
-    // Pause rendering when scrolled out of view to save RAM & CPU
-    const observer = new IntersectionObserver(
-      (entries) => {
-        entries.forEach((entry) => {
-          isVisible = entry.isIntersecting;
-          if (isVisible && !animId) {
-            animate();
-          }
-        });
-      },
-      { threshold: 0.05 }
-    );
-    observer.observe(container);
+    const animated = !prefersReducedMotion();
+    const stop = runWhileVisible(container, animated, draw);
 
     const handleResize = () => {
-      if (!container) return;
-      width = container.clientWidth;
-      height = container.clientHeight;
-      camera.aspect = width / height;
+      camera.aspect = container.clientWidth / container.clientHeight;
       camera.updateProjectionMatrix();
-      renderer.setSize(width, height);
+      renderer.setSize(container.clientWidth, container.clientHeight);
+      if (!animated) draw(0);
     };
     window.addEventListener("resize", handleResize, { passive: true });
 
     return () => {
-      observer.disconnect();
+      stop();
       window.removeEventListener("mousemove", handleMouseMove);
       window.removeEventListener("resize", handleResize);
-      if (animId) cancelAnimationFrame(animId);
-      nodeGeo.dispose();
-      nodeMat.dispose();
-      lineGeo.dispose();
-      lineMat.dispose();
-      renderer.dispose();
-      if (container.contains(renderer.domElement)) {
-        container.removeChild(renderer.domElement);
-      }
+      disposeScene(scene, renderer);
     };
   }, []);
 
-  return <div ref={containerRef} className="absolute inset-0 w-full h-full pointer-events-none" />;
+  return <div ref={containerRef} className="absolute inset-0" aria-hidden="true" />;
 }

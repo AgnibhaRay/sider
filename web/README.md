@@ -1,36 +1,38 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# Sider website
 
-## Getting Started
+One Next.js app that serves two sites, chosen by host in `src/proxy.ts`:
 
-First, run the development server:
+| Host | Pages |
+| --- | --- |
+| siderdb.vercel.app, and any other host | `/`: the SiderDB landing page |
+| sider-cloud.vercel.app | `/`: the Sider Cloud landing page, `/docs`, `/console`, `/sign-in`, `/sign-up` |
+
+On localhost the Cloud landing page is at `/cloud`.
+
+## Run it
 
 ```bash
+npm ci
+cp .env.example .env.local   # then fill it in; everything in it is optional
 npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+Use `localhost`, not `127.0.0.1`: with `next start -H 127.0.0.1` Clerk's middleware makes Next.js proxy `/api/cloud` requests to itself, and they fail.
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+| Command | Does |
+| --- | --- |
+| `npm run lint` | ESLint |
+| `npm test` | Tests of the Cloud gateway, with Node's test runner (22.18 or newer) |
+| `npm run build` | Production build and type check |
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## The console
 
-## Learn More
+The browser only talks to `/api/cloud/**` on this site. `src/lib/cloud-gateway.ts` forwards an allowlist of requests to the `sider-cloud` supervisor (`cmd/sider-cloud`) at `SIDER_CLOUD_URL`. It adds the admin token and the Clerk user id as `X-Sider-Owner`, and the supervisor shows each owner only their own databases.
 
-To learn more about Next.js, take a look at the following resources:
+Without Clerk keys nobody can sign in, and without `SIDER_CLOUD_URL` and `SIDER_CLOUD_ADMIN_TOKEN` the console says that it is not connected. Its demo mode shows invented data under a banner that says so.
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+A supervisor used by the deployed site must be reachable from Vercel, so a private address does not work, and it must be behind https because the admin token is sent with every request.
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+## Benchmarks
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+`src/data/benchmarks.ts` holds the published numbers. While `results` is empty, the page explains how to measure instead. Add only numbers that came out of `cmd/sider-bench`, together with the machine and commit they were measured on.
