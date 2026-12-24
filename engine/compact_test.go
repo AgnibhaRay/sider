@@ -214,7 +214,9 @@ func TestCompactionFailure(t *testing.T) {
 			}
 			must(t, db.Health())
 			wantDump(t, db, want)
-			// Whichever manifest is on disk now, it must be usable.
+			// Whichever manifest is on disk now, it must be usable. The files can
+			// be copied once the flusher has removed the segments of the last flush.
+			eventually(t, "old segments are gone", func() bool { return len(glob(t, db.opts.Dir, "sider.wal.*")) == 1 })
 			cp := mustOpen(t, Options{Dir: copyDir(t, db.opts.Dir)})
 			wantDump(t, cp, want)
 			must(t, db.Compact(bg))

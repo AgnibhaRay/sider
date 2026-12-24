@@ -1,20 +1,20 @@
-import { OG_SIZE, PUTTY, renderCard } from "@/lib/og-card";
+import { OG_SIZE, IVORY, renderCard } from "@/lib/og-card";
 
-export const alt = "SiderDB: a crash-safe key-value store in Go";
+export const alt = "Introducing Sider 2.2";
 export const size = OG_SIZE;
 export const contentType = "image/png";
 
 export default function Image() {
   return renderCard({
-    site: "SiderDB",
-    tag: "Open source, in Go",
-    headline: ["High persistence", "on silicon."],
-    body: "A log-structured key-value store with TTLs and pub/sub. Every acknowledged write has been fsynced.",
+    site: "Sider",
+    tag: "Release",
+    headline: ["Introducing", "Sider 2.2"],
+    body: "A key-value store that syncs every write to disk before it says OK.",
     facts: [
       { label: "Dependencies", value: "None" },
-      { label: "Protocol", value: "RESP2 and plain lines" },
+      { label: "Clients", value: "Any RESP2 Redis client" },
       { label: "Storage", value: "Checksummed LSM tree" },
     ],
-    colors: PUTTY,
+    colors: IVORY,
   });
 }
