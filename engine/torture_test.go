@@ -1688,7 +1688,8 @@ func TestTortureBitFlips(t *testing.T) {
 			for _, f := range files {
 				if strings.Contains(f.Name(), ".corrupt-") {
 					tail := readFile(t, c, filepath.Join("db", f.Name()))
-					if !bytes.HasSuffix(raw, tail) {
+					// Zeros at the end could be reserved space, and are not saved.
+					if !bytes.HasSuffix(bytes.TrimRight(raw, "\x00"), tail) {
 						t.Fatalf("%s: the saved tail is not the one cut off", what)
 					}
 					saved = int64(len(tail))
