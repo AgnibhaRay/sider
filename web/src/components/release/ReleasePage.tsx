@@ -2,6 +2,7 @@ import React from "react";
 import { Hanken_Grotesk, Source_Serif_4 } from "next/font/google";
 import { benchmarks } from "@/data/benchmarks";
 import { REPO_URL, SITES } from "@/lib/site";
+import { Boxkeel } from "../Boxkeel";
 import { SiderLogo } from "../SiderLogo";
 import { BenchmarkTable, MixedChart, mixedRatio } from "./BenchmarkTable";
 import { GetStarted } from "./GetStarted";
@@ -65,9 +66,12 @@ export function ReleasePage() {
       </a>
       <header className={styles.header}>
         <a href="#top" className={styles.brand} aria-label="Sider home">
-          <SiderLogo size={28} />
+          <SiderLogo size={30} />
           <span>Sider</span>
         </a>
+        <p className={styles.from}>
+          from <Boxkeel />
+        </p>
         <nav aria-label="Main">
           {NAV.map((l) => (
             <a key={l.href} href={l.href}>
@@ -267,7 +271,7 @@ export function ReleasePage() {
       <footer className={styles.footer}>
         <div>
           <a href="#top" className={styles.brand} aria-label="Back to the top">
-            <SiderLogo size={28} inverted />
+            <SiderLogo size={30} inverted />
             <span>Sider</span>
           </a>
           <nav aria-label="Project">
@@ -290,6 +294,9 @@ export function ReleasePage() {
             <a href="https://www.instagram.com/agnibharay">Instagram</a>
           </nav>
         </div>
+        <p className={styles.endorsement}>
+          Sider is an open-source project from <Boxkeel inverted />, made and maintained by Agnibha Ray.
+        </p>
         <p>&copy; {new Date().getFullYear()} Agnibha Ray. Open source under the MIT licence.</p>
       </footer>
     </div>

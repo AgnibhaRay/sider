@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Introducing Sider 2.2</title>
+<link rel="stylesheet" href="fonts.css">
+<style>
+  :root {
+    --muted: #63625c;
+    --serif: "Source Serif 4", serif; --sans: "Hanken Grotesk", sans-serif; --mono: "JetBrains Mono", monospace;
+  }
+  html, body { margin: 0; background: #000; overflow: hidden; }
+  #stage { position: relative; overflow: hidden; background: var(--ivory); color: var(--slate); }
+  .scene { position: absolute; inset: 0; visibility: hidden; }
+  .scene > svg { position: absolute; inset: 0; overflow: visible; }
+  #paper { position: absolute; inset: 0; }
+  .t { position: absolute; white-space: pre; line-height: 1.08; font-family: var(--serif); font-weight: 400; letter-spacing: -0.022em; font-optical-sizing: auto; }
+  .t span { display: inline-block; white-space: pre; will-change: transform; }
+  .sans { font-family: var(--sans); letter-spacing: -0.005em; line-height: 1.4; }
+  .mono { font-family: var(--mono); letter-spacing: -0.02em; font-variant-ligatures: none; line-height: 1.3; }
+  .ivory { color: var(--ivory); } .muted { color: var(--muted); } .clay { color: var(--clay); }
+  .lockup { display: flex; justify-content: center; align-items: center; }
+  .lockup .pair { display: inline-flex; align-items: center; }
+  .lockup svg { display: block; }
+  .lockup .name { font-family: "Space Grotesk", sans-serif; font-weight: 700; letter-spacing: -0.01em; }
+  .cursor { display: inline-block; width: .56em; height: 1.08em; vertical-align: -0.2em; margin-left: .06em; background: currentColor; }
+</style>
+<div id="stage"><canvas id="paper"></canvas></div>
+<script>
+  /* film.html is 16:9; film.html?tall is 9:16, for stories, composed again and not cropped.
+     ?christmas dresses either of them for the season. */
+  const query = new URLSearchParams(location.search);
+  const TALL = query.has("tall");
+  const CHRISTMAS = query.has("christmas");
+  const COLOR = { ivory: "#faf9f5", oat: "#f0eee6", slate: "#141413", clay: "#d97757", rust: "#a8482a", sage: "#bcd1ca", moss: "#7f9f97", sand: "#e9cfa6", pine: "#23303a" };
+  if (CHRISTMAS) Object.assign(COLOR, { clay: "#cf4432", rust: "#96291f", sage: "#c0d6ca", moss: "#5f9079", sand: "#edcb85", pine: "#163a31" });
+  for (const [name, value] of Object.entries(COLOR)) document.documentElement.style.setProperty(`--${name}`, value);
+  const [W, H] = TALL ? [1080, 1920] : [1920, 1080];
+  Object.assign(document.getElementById("paper"), { width: W, height: H });
+  Object.assign(document.getElementById("stage").style, { width: `${W}px`, height: `${H}px` });
+</script>
+<script src="cues.js"></script>
+<script src="paper.js"></script>
+<script src="christmas.js"></script>
+<script src="film.js"></script>
+</html>

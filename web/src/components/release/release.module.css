@@ -66,9 +66,19 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  font-size: 20px;
-  font-weight: 650;
+  font: 500 25px/1 var(--serif);
   letter-spacing: -0.02em;
+}
+.from {
+  margin-left: -10px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+  font-size: 15px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.from > span {
+  color: var(--slate);
 }
 .header nav {
   display: flex;
@@ -469,9 +479,14 @@
   color: var(--ivory);
 }
 .footer > p {
-  margin-top: 72px;
+  margin-top: 12px;
   font-size: 14px;
   color: #a3a198;
+}
+.footer > .endorsement {
+  margin-top: 72px;
+  font: 400 clamp(19px, 2vw, 24px) / 1.5 var(--serif);
+  color: var(--ivory);
 }
 
 @media (max-width: 820px) {
@@ -488,6 +503,11 @@
   }
   .footer > div {
     grid-template-columns: 1fr 1fr;
+  }
+}
+@media (max-width: 420px) {
+  .from {
+    display: none; /* the footer says it too */
   }
 }
 @media (max-width: 640px) {
