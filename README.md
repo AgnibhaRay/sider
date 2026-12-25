@@ -1,8 +1,8 @@
 <p align="center">
-  <img src=".github/assets/sider-banner.svg" alt="Sider" width="800" />
+  <img src=".github/assets/sider-banner.svg" alt="Sider, an open-source project from Boxkeel" width="800" />
 </p>
 
-Sider is a persistent key-value store with TTLs, atomic operations, prefix deletes and pub/sub. It is one Go binary with no dependencies. Redis clients can talk to it, and Go programs can embed the storage engine directly.
+Sider is a persistent key-value store with TTLs, atomic operations, prefix deletes and pub/sub. It is one Go binary with no dependencies. Redis clients can talk to it, and Go programs can embed the storage engine directly. It is an open-source project from Boxkeel, made and maintained by [Agnibha Ray](https://github.com/AgnibhaRay).
 
 It stores data in a log-structured merge tree: writes go to a write-ahead log and an in-memory table, which is flushed to sorted, checksummed files that are merged in the background. The dataset may be larger than memory.
 

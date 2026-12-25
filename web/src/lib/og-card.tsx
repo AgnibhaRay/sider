@@ -1,5 +1,18 @@
 import { ImageResponse } from "next/og";
 
+/* The marks of SiderLogo.tsx and Boxkeel.tsx, drawn again because the image renderer
+   takes no components with fonts or classes. */
+const Mark = ({ size, stroke, boxkeel = false }: { size: number; stroke: string; boxkeel?: boolean }) => (
+  <svg width={size} height={size} viewBox="2 2 28 28" fill="none">
+    <rect x="3" y="3" width="26" height="26" fill={boxkeel ? "#0a65db" : "#d97757"} stroke={stroke} strokeWidth="2" />
+    {boxkeel ? (
+      <circle cx="16" cy="16" r="5" fill="#fff9f0" />
+    ) : (
+      <path d="M16 6.25A6.5 6.5 0 0 0 16 19.25ZM16 12.75A6.5 6.5 0 0 1 16 25.75Z" fill="#faf9f5" />
+    )}
+  </svg>
+);
+
 interface Card {
   site: string;
   tag: string;
@@ -30,7 +43,13 @@ export function renderCard({ site, tag, headline, body, facts, colors }: Card) {
         }}
       >
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <span style={{ fontSize: 30, fontWeight: 700 }}>{site}</span>
+          <div style={{ display: "flex", alignItems: "center", gap: 18, fontSize: 32, fontWeight: 700 }}>
+            <Mark size={56} stroke={colors.ink} />
+            <span>{site}</span>
+            <span style={{ fontSize: 22, fontWeight: 400, color: colors.muted, marginLeft: 6 }}>from</span>
+            <Mark size={24} stroke={colors.ink} boxkeel />
+            <span style={{ fontSize: 24, marginLeft: -8 }}>Boxkeel</span>
+          </div>
           <span
             style={{
               padding: "8px 20px",
