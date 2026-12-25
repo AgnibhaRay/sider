@@ -99,7 +99,7 @@ func TestRecoverTornTail(t *testing.T) {
 		must(t, os.WriteFile(filepath.Join(dir, segment), content, 0o600))
 		db := mustOpen(t, Options{Dir: dir})
 		wantDump(t, db, want)
-		tail := string(content[valid:])
+		tail := strings.TrimRight(string(content[valid:]), "\x00") // zeros are reserved space
 		if n := db.Stats().RecoveryDropped; n != int64(len(tail)) {
 			t.Fatalf("%s: dropped %d, want %d", name, n, len(tail))
 		}
@@ -465,6 +465,7 @@ type lazyFS struct{ vfs.FS }
 type lazyFile struct{ vfs.File }
 
 func (lazyFile) Sync() error        { return nil }
+func (lazyFile) SyncData() error    { return nil }
 func (lazyFS) SyncDir(string) error { return nil }
 func (l lazyFS) OpenFile(name string, flag int, perm os.FileMode) (vfs.File, error) {
 	f, err := l.FS.OpenFile(name, flag, perm)

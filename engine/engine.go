@@ -565,6 +565,9 @@ func (db *DB) Close() error {
 
 		err := db.failure()
 		if err == nil {
+			if db.wal.end > db.wal.size.Load() {
+				db.wal.trim() // tidy, but not necessary
+			}
 			if err = db.wal.sync(); err != nil {
 				err = fmt.Errorf("%w: %w", ErrStorage, err)
 			}

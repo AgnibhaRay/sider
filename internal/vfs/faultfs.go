@@ -19,9 +19,9 @@ type FaultOp string
 
 const (
 	OpOpen     FaultOp = "open"
-	OpRead     FaultOp = "read" // Read and ReadAt
-	OpWrite    FaultOp = "write"
-	OpSync     FaultOp = "sync"
+	OpRead     FaultOp = "read"  // Read and ReadAt
+	OpWrite    FaultOp = "write" // Write and WriteAt
+	OpSync     FaultOp = "sync"  // Sync and SyncData
 	OpSyncDir  FaultOp = "syncdir"
 	OpTruncate FaultOp = "truncate" // File.Truncate, not O_TRUNC
 	OpRename   FaultOp = "rename"
@@ -213,13 +213,17 @@ type faultFile struct {
 	name string
 }
 
-func (f *faultFile) Sync() error {
+func (f *faultFile) Sync() error { return f.sync(f.File.Sync) }
+
+func (f *faultFile) SyncData() error { return f.sync(f.File.SyncData) }
+
+func (f *faultFile) sync(do func() error) error {
 	r := f.fs.check(OpSync, f.name)
 	if r == nil {
-		return f.File.Sync()
+		return do()
 	}
 	if r.After {
-		if err := f.File.Sync(); err != nil {
+		if err := do(); err != nil {
 			return err
 		}
 	} else if file, ok := f.File.(interface{ loseWrites() }); ok {
@@ -232,10 +236,16 @@ func (f *faultFile) Truncate(size int64) error {
 	return f.fs.run(func() error { return f.File.Truncate(size) }, OpTruncate, f.name)
 }
 
-func (f *faultFile) Write(p []byte) (int, error) {
+func (f *faultFile) Write(p []byte) (int, error) { return f.write(p, f.File.Write) }
+
+func (f *faultFile) WriteAt(p []byte, off int64) (int, error) {
+	return f.write(p, func(p []byte) (int, error) { return f.File.WriteAt(p, off) })
+}
+
+func (f *faultFile) write(p []byte, do func([]byte) (int, error)) (int, error) {
 	r := f.fs.check(OpWrite, f.name)
 	if r == nil {
-		return f.File.Write(p)
+		return do(p)
 	}
 	k := min(r.ShortWrite, len(p))
 	if r.After {
@@ -244,7 +254,7 @@ func (f *faultFile) Write(p []byte) (int, error) {
 	n := 0
 	if k > 0 {
 		var err error
-		if n, err = f.File.Write(p[:k]); err != nil {
+		if n, err = do(p[:k]); err != nil {
 			return n, err
 		}
 	}

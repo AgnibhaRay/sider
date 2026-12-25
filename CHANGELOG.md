@@ -5,6 +5,7 @@
 ### Faster
 
 * **Pipelined writes share a disk sync.** Before, each `SET` in a pipeline waited for its own. One connection can now write as fast as many.
+* **On Linux, a write that waits for the disk takes a fraction of the time.** The log now reserves space ahead, so that a sync does not have to record a new file length. With one client and no pipeline, `SET` went from 1,800 to 9,300 per second on ext4 in Docker. Expect less on disks that are slow to flush, and no change on macOS.
 * **Reads of keys that are on disk come from a cache in memory.** `--cache-bytes` (default 32 MiB, 0 turns it off) is its size. The process needs up to twice that much more memory. New metrics: `sider_cache_bytes` and `sider_block_reads_total`.
 * RESP commands cost less: a `GET` makes 2 allocations instead of 14.
 

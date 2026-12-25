@@ -26,7 +26,7 @@ The module is `github.com/AgnibhaRay/sider/v2`, targets Go 1.24, and has no depe
 5. If a WAL fsync fails, the engine becomes read-only until restarted (a failed fsync cannot be retried safely). The restart writes the bytes it recovered from the newest segment again and syncs them before it accepts writes, because after a failed fsync the operating system may show data that is not on disk and never write it. Failed syncs of tables, the manifest or a directory are failed flushes or compactions: they are retried with new files (guarantee 6). If a WAL append fails (for example, disk full), it is rolled back by truncation and the engine keeps running; if the rollback fails too, the engine becomes read-only.
    `Health`, and with it `/ready`, reports an error from the first failed append on. Until writes work again the engine makes a test append every second, of 64 KiB or as large as the largest append that failed, so it recovers by itself once there is space. Deletes are appends too, and are refused on a full disk.
 6. A failed flush never discards the WAL. The memtable stays readable, the flush is retried with backoff, and writes start failing with `ErrStorage` once too many memtables are waiting.
-7. Unreadable WAL tail bytes are copied to a `*.corrupt-<unix-nanos>` file and logged before being cut off. They are never silently dropped.
+7. Unreadable WAL tail bytes are copied to a `*.corrupt-<unix-nanos>` file and logged before being cut off. They are never silently dropped. Zeros at the very end are not reported: they are the space reserved for further records (see WAL).
 
 ## Write path
 
@@ -50,6 +50,8 @@ Files not named by the manifest are orphans from an interrupted operation and ar
 ### WAL
 
 A segment starts with an 8-byte magic, the id of its database (`u64`) and a CRC of both. Then follow records: `crc32c(u32) | length(u32) | payload`. The CRC covers the length and the payload. The payload holds the first sequence number, the operation count and the operations (`kind | key length | value length | expiry unix nanos | key | value`). Lengths are validated before anything is allocated.
+
+The newest segment is kept longer than its records by as much as it holds, between 4 KiB and 256 KiB. The rest is zeros, which the next records overwrite. A file that grows with every write makes each sync wait for the filesystem to record the new length too, which on ext4 took several times as long as the data itself. On Linux a sync of the log is therefore an `fdatasync`, except after a truncation, which needs a full `fsync`. No record starts with a zero length, so after a crash the zeros mark the end. They are cut off when a segment is finished, before the next one is created, and by `Close`. If there is no room for them, writes go on without.
 
 Recovery replays segments in order, skipping sequences already in tables. In the newest segment an invalid record ends recovery there (guarantee 7). In any older segment it is `ErrCorrupt`.
 
