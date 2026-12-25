@@ -77,6 +77,8 @@ func (f *fakeStore) Get(key string) (engine.Entry, error) {
 	return e, nil
 }
 
+func (f *fakeStore) View(key string) (engine.Entry, error) { return f.Get(key) }
+
 func (f *fakeStore) Put(key string, value []byte, ttl time.Duration) error {
 	_, err := f.Set(key, value, engine.SetOptions{TTL: ttl})
 	return err
@@ -92,31 +94,37 @@ func (f *fakeStore) PutAll(pairs []engine.KeyValue) error {
 }
 
 func (f *fakeStore) Set(key string, value []byte, o engine.SetOptions) (bool, error) {
+	_, ok, err := f.swap(key, value, o)
+	return ok, err
+}
+
+// swap is Set that also returns the entry there was.
+func (f *fakeStore) swap(key string, value []byte, o engine.SetOptions) (old engine.Entry, ok bool, err error) {
 	if err := f.begin("set"); err != nil {
-		return false, err
+		return old, false, err
 	}
 	switch {
 	case key == "":
-		return false, engine.ErrEmptyKey
+		return old, false, engine.ErrEmptyKey
 	case len(key) > 64<<10:
-		return false, engine.ErrKeyTooLarge
+		return old, false, engine.ErrKeyTooLarge
 	case len(value) > 16<<20:
-		return false, engine.ErrValueTooLarge
+		return old, false, engine.ErrValueTooLarge
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	old, exists := f.live(key)
 	if o.NX && exists || o.XX && !exists || o.IfEqual != nil && (!exists || !bytes.Equal(old.Value, *o.IfEqual)) {
-		return false, nil
+		return old, false, nil
 	}
-	e := engine.Entry{Key: key, Value: value, Tier: "memtable"}
+	e := engine.Entry{Key: key, Value: bytes.Clone(value), Tier: "memtable"}
 	if o.TTL > 0 {
 		e.ExpiresAt = time.Now().Add(o.TTL)
 	} else if o.KeepTTL {
 		e.ExpiresAt = old.ExpiresAt
 	}
 	f.data[key] = e
-	return true, nil
+	return old, true, nil
 }
 
 func (f *fakeStore) Delete(keys ...string) (int, error) {
@@ -214,6 +222,39 @@ func (f *fakeStore) ClearPrefix(prefix string) (int, error) {
 	return n, nil
 }
 
+// Run does one operation per call. The engine rarely stops early, but it may.
+func (f *fakeStore) Run(ops []engine.Op) int {
+	for i := range ops[:1] {
+		o := &ops[i]
+		o.Entry, o.OK, o.N, o.Err = engine.Entry{}, false, 0, nil
+		switch o.Kind {
+		case engine.OpGet:
+			o.Entry, o.Err = f.Get(o.Key)
+		case engine.OpSet:
+			var old engine.Entry
+			if old, o.OK, o.Err = f.swap(o.Key, o.Value, o.Set); o.ReturnOld {
+				o.Entry = old
+			}
+		case engine.OpPutAll:
+			o.Err = f.PutAll(o.Pairs)
+		case engine.OpDelete:
+			n, err := f.Delete(o.Keys...)
+			o.N, o.Err = int64(n), err
+		case engine.OpDeleteIfEqual:
+			o.OK, o.Err = f.DeleteIfEqual(o.Key, o.Value)
+		case engine.OpExpire:
+			o.OK, o.Err = f.Expire(o.Key, o.At)
+		case engine.OpPersist:
+			o.OK, o.Err = f.Persist(o.Key)
+		case engine.OpIncr:
+			o.N, o.Err = f.IncrBy(o.Key, o.Delta)
+		default:
+			o.Err = errors.New("unknown kind of operation")
+		}
+	}
+	return 1
+}
+
 func (f *fakeStore) Scan(o engine.ScanOptions) ([]engine.Entry, string, error) {
 	if err := f.begin("scan"); err != nil {
 		return nil, "", err
@@ -285,7 +326,7 @@ type testServer struct {
 
 func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
 
-func startServer(t *testing.T, store Store, cfg Config, tune ...func(*Server)) *testServer {
+func startServer(t testing.TB, store Store, cfg Config, tune ...func(*Server)) *testServer {
 	t.Helper()
 	if cfg.Logger == nil {
 		cfg.Logger = quietLogger()
@@ -311,7 +352,7 @@ func startServer(t *testing.T, store Store, cfg Config, tune ...func(*Server)) *
 	return ts
 }
 
-func listen(t *testing.T) net.Listener {
+func listen(t testing.TB) net.Listener {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

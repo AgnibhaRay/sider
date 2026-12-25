@@ -34,6 +34,8 @@ Writers queue a request. One goroutine at a time is the leader: it evaluates eve
 
 A write is visible to readers only once it is durable to the level of the sync mode.
 
+One caller can hand over many operations at once with `Run`. They are evaluated in order like those of different callers, each with its own record in the log, and share the sync. It is not a transaction: a crash can leave the first of them without the rest, never the other way around. The server uses it for pipelines.
+
 `ClearPrefix` deletes every key live at the moment it is evaluated. It may be split into several WAL records, so a crash part-way can leave some keys; it returns only when all are durable.
 
 ## Files
@@ -56,6 +58,8 @@ Recovery replays segments in order, skipping sequences already in tables. In the
 ### Tables
 
 Blocks of about 16 KiB of sorted entries, each with a CRC, then an index block (first key, offset, length), a Bloom filter sized at 10 bits per key, and a fixed footer with offsets, entry count, CRC and magic. Index and filter stay in memory; the file stays open. A lookup reads at most one block per table that passes the filter.
+
+Blocks that lookups have read stay in memory, up to `CacheBytes` in all, with the position of each entry. When there is no more room, a block gets in only if it was wanted before not long ago, and replaces one that has not been used lately; so reading a large database once does not push out what is read all the time. Scans and compaction use what is there but add nothing. A block is verified before it is kept, and leaves with its table.
 
 ### Compaction
 
@@ -110,7 +114,9 @@ Any Redis client works for: `AUTH HELLO PING ECHO QUIT SELECT(0) CLIENT COMMAND 
 
 `SCAN` goes in key order and returns every key present throughout exactly once. A cursor is a random number that the server maps to the last key examined. The table is bounded (16384 cursors, 16 MiB, least recently used evicted) and does not survive a restart; an unknown cursor is an error, never a shortened scan. A page can hold one key more than `COUNT` if data from v2.1 contains the empty key.
 
-Replies to a pipeline are batched, and flushed at least every 100 ms while it runs. A client may send a whole pipeline before it reads: up to 64 MiB of replies wait in memory. Beyond that the server stops reading commands until the client has read some, and disconnects it, with a log line and `sider_stuck_clients_dropped_total`, if it accepts nothing for 30 seconds. Each write in a pipeline waits for its own sync in `SyncAlways`; use `MSET` for bulk loading.
+Replies to a pipeline are batched, and flushed at least every 100 ms while it runs, unless a single command or commit takes longer. A client may send a whole pipeline before it reads: up to 64 MiB of replies wait in memory. Beyond that the server stops reading commands until the client has read some, and disconnects it, with a log line and `sider_stuck_clients_dropped_total`, if it accepts nothing for 30 seconds.
+
+Consecutive writes of a pipeline are gathered as long as the client has sent more, up to 4096 commands or 4 MiB, and then committed with one sync. Their replies follow when that is done, so an `OK` means as much as it does without a pipeline. Reads of one key (`GET`, `TTL`, `STRLEN`, `TYPE`) that come between them are part of the batch and see the writes before them. Any other command first commits what has been gathered. A client that sends one command at a time is not kept waiting for more. Over TLS and on Windows, a batch is no larger than what one read of the connection returns (8 KiB). The line protocol and HTTP do not gather.
 
 Pub/sub is at-most-once and in memory. A subscriber that falls too far behind is disconnected rather than allowed to block publishers.
 

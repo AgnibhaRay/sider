@@ -38,6 +38,7 @@ type config struct {
 	authTokenFile    string
 	memtableLimit    int
 	memtableBytes    int64
+	cacheBytes       int64
 	sync             string
 	syncInterval     time.Duration
 	corsOrigins      string
@@ -95,6 +96,7 @@ func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
 		SyncInterval:    cfg.syncInterval,
 		MemtableBytes:   cfg.memtableBytes,
 		MemtableEntries: cfg.memtableLimit,
+		CacheBytes:      cfg.engineCache(),
 		Logger:          log,
 	})
 	if err != nil {
@@ -196,6 +198,7 @@ func parseConfig(args []string, env func(string) (string, bool), output io.Write
 	fs.StringVar(&c.authTokenFile, "auth-token-file", "", "file containing the token")
 	fs.IntVar(&c.memtableLimit, "memtable-limit", 0, "also flush the memtable at this many keys; 0 = by size only")
 	fs.Int64Var(&c.memtableBytes, "memtable-bytes", 8<<20, "flush the memtable at this size")
+	fs.Int64Var(&c.cacheBytes, "cache-bytes", 32<<20, "keep up to this much of the tables in memory; 0 = none")
 	fs.StringVar(&c.sync, "sync", "always", "when writes reach the disk: always, interval or never")
 	fs.DurationVar(&c.syncInterval, "sync-interval", 100*time.Millisecond, "sync period for --sync=interval")
 	fs.StringVar(&c.corsOrigins, "cors-origins", "", "comma-separated browser origins allowed to use the HTTP API; * allows any")
@@ -238,6 +241,15 @@ func parseConfig(args []string, env func(string) (string, bool), output io.Write
 	return c, c.validate()
 }
 
+// engineCache translates the flag, where 0 means none, for the engine, where it
+// means the default.
+func (c *config) engineCache() int64 {
+	if c.cacheBytes == 0 {
+		return -1
+	}
+	return c.cacheBytes
+}
+
 func (c *config) validate() error {
 	var err error
 	if c.port, err = listenAddress(c.port); err != nil {
@@ -270,8 +282,8 @@ func (c *config) validate() error {
 	if c.logFormat != "text" && c.logFormat != "json" {
 		return fmt.Errorf("log-format: %q is not text or json", c.logFormat)
 	}
-	if c.memtableLimit < 0 || c.memtableBytes <= 0 || c.syncInterval <= 0 || c.maxClients <= 0 || c.idleTimeout < 0 {
-		return errors.New("memtable-bytes, sync-interval and max-clients must be positive; memtable-limit and idle-timeout must not be negative")
+	if c.memtableLimit < 0 || c.memtableBytes <= 0 || c.cacheBytes < 0 || c.syncInterval <= 0 || c.maxClients <= 0 || c.idleTimeout < 0 {
+		return errors.New("memtable-bytes, sync-interval and max-clients must be positive; memtable-limit, cache-bytes and idle-timeout must not be negative")
 	}
 
 	if c.authTokenFile != "" {

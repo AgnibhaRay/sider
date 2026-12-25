@@ -87,7 +87,7 @@ func (db *DB) recover() error {
 		}
 	}
 
-	tables, err := openTables(db.fs, dir, m.tables)
+	tables, err := openTables(db.fs, dir, m.tables, db.cache)
 	if err != nil {
 		return err
 	}
@@ -168,7 +168,7 @@ func listTables(fsys vfs.FS, dir string) ([]uint64, error) {
 	return nums, nil
 }
 
-func openTables(fsys vfs.FS, dir string, metas []tableMeta) (tables []*table, err error) {
+func openTables(fsys vfs.FS, dir string, metas []tableMeta, cache *blockCache) (tables []*table, err error) {
 	defer func() {
 		if err != nil {
 			for _, t := range tables {
@@ -177,7 +177,7 @@ func openTables(fsys vfs.FS, dir string, metas []tableMeta) (tables []*table, er
 		}
 	}()
 	for _, meta := range metas {
-		t, err := openTableFile(fsys, dir, meta.num)
+		t, err := openTableFile(fsys, dir, meta.num, cache)
 		if errors.Is(err, fs.ErrNotExist) {
 			return tables, corruptf("table %s is missing", tableName(dir, meta.num))
 		}

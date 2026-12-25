@@ -46,6 +46,7 @@ type Options struct {
 	SyncInterval    time.Duration // default 100ms, for SyncInterval
 	MemtableBytes   int64         // flush threshold; default 8 MiB
 	MemtableEntries int           // optional extra flush threshold; 0 = none
+	CacheBytes      int64         // table blocks kept in memory; default 32 MiB, negative = none
 	MaxKeySize      int           // default 64 KiB
 	MaxValueSize    int           // default 16 MiB
 	Logger          *slog.Logger  // default slog.Default()
@@ -91,6 +92,8 @@ type Stats struct {
 	ImmutableMemtables int
 	Tables             int
 	TableBytes         int64
+	CacheBytes         int64  // table blocks in memory
+	BlockReads         uint64 // blocks that lookups had to read from the disk
 	WALBytes           int64
 	WALSyncs           uint64
 	WriteBatches       uint64

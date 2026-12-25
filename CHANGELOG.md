@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Faster
+
+* **Pipelined writes share a disk sync.** Before, each `SET` in a pipeline waited for its own. One connection can now write as fast as many.
+* **Reads of keys that are on disk come from a cache in memory.** `--cache-bytes` (default 32 MiB, 0 turns it off) is its size. The process needs up to twice that much more memory. New metrics: `sider_cache_bytes` and `sider_block_reads_total`.
+* RESP commands cost less: a `GET` makes 2 allocations instead of 14.
+
+### Added
+
+* `engine`: `Run` does many operations with one sync, and `View` is `Get` without copying the value. `Options.CacheBytes`, `Stats.CacheBytes` and `Stats.BlockReads`.
+
 ## 2.2.0 (2026-12-25)
 
 The engine, the server, the drivers and the supervisor were rewritten. Data from 2.1 and earlier is converted on the first start; see "Upgrading" in the README.

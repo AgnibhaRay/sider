@@ -22,7 +22,7 @@ What it does not do:
 * **Strings only.** No lists, hashes, sets, streams, scripts or `MULTI`. One database.
 * **Pub/sub is at most once and in memory.** A message reaches the subscribers connected at that moment. A subscriber that disconnects or falls too far behind misses messages.
 * **No eviction.** There is no memory or disk limit after which old keys are dropped. Expired keys disappear at once for readers; compaction reclaims their space later.
-* **Memory grows with the data.** The block index and Bloom filters of every table stay in memory, plus up to five in-memory tables of `--memtable-bytes`, plus the requests and replies in transit. Values stay on disk. See [Memory](#memory).
+* **Memory grows with the data.** The block index and Bloom filters of every table stay in memory, plus up to five in-memory tables of `--memtable-bytes` and `--cache-bytes` of what is read most, plus the requests and replies in transit. Values stay on disk. See [Memory](#memory).
 * `DBSIZE` and `KEYS` read all keys. Compaction can temporarily need as much free disk space as the data takes.
 * **Backups are full copies, made on request** ([below](#backup-and-restore)). Nothing schedules them, deletes old ones or copies them to another machine, and there is no recovery to a point between two backups.
 
@@ -64,7 +64,7 @@ db = redis.Redis(port=4000, password="...", protocol=2)
 db.set("greeting", "hello", ex=60)
 ```
 
-A pipeline can have any number of commands, but no more than 64 MiB of replies should be waiting while the client is still sending; split it if there can be more. Most clients send all of it before they read, and would block.
+The writes that are in the pipeline when it reaches the server share disk syncs, so one connection can store thousands of values in the time of a few. A pipeline can have any number of commands, but no more than 64 MiB of replies should be waiting while the client is still sending; split it if there can be more. Most clients send all of it before they read, and would block.
 
 Newer clients ask for RESP3, which Sider refuses. redis-cli, redis-py, go-redis and ioredis then use RESP2 by themselves. node-redis 6 does not: pass `RESP: 2` to `createClient`.
 
@@ -176,6 +176,7 @@ Each flag can also be set as an environment variable; the flag wins.
 | `--sync` | `SIDER_SYNC` | `always` | `interval`: a power loss can lose about the last `--sync-interval`. `never`: up to the operating system. Neither loses anything when only the process dies. |
 | `--sync-interval` | `SIDER_SYNC_INTERVAL` | `100ms` | |
 | `--memtable-bytes` | `SIDER_MEMTABLE_BYTES` | `8388608` | Flush the in-memory table at this size |
+| `--cache-bytes` | `SIDER_CACHE_BYTES` | `33554432` | Keep this much of what is read most in memory; 0 is off |
 | `--memtable-limit` | `SIDER_MEMTABLE_LIMIT` | `0` | Also flush at this many keys; 0 is off |
 | `--max-clients` | `SIDER_MAX_CLIENTS` | `10000` | Per port. Lowered, with a warning, if the limit on open files (`ulimit -n`) is too small for it |
 | `--idle-timeout` | `SIDER_IDLE_TIMEOUT` | `0` | Disconnect idle clients, except subscribers; 0 is never. With a token set, a client always has 30 seconds to authenticate |
@@ -236,9 +237,11 @@ Scrape `/metrics` and alert on:
 * `sider_pubsub_slow_subscribers_dropped_total` rising: subscribers cannot keep up.
 * `sider_stuck_clients_dropped_total` rising: clients send without reading the replies. Usually the pipelines are too large.
 
+If reads are slow, compare `sider_block_reads_total` with the reads: each one is a read of the disk (or of the file cache of the kernel) that a larger `--cache-bytes` may save.
+
 ### Memory
 
-As a rule of thumb the process needs (5 x `--memtable-bytes` + clients writing or reading at once x value size) x 2, plus about 1.5 bytes per key and 10 MB per GB of data for filters and indexes. The factor 2 is for the garbage collector. With the defaults and small values that is about 80 MB; with 50 clients writing 1 MB values, about 180 MB. A client that pipelines without reading can hold another 64 MiB of replies.
+As a rule of thumb the process needs (5 x `--memtable-bytes` + `--cache-bytes` + clients writing or reading at once x value size) x 2, plus about 1.5 bytes per key and 10 MB per GB of data for filters and indexes. The factor 2 is for the garbage collector. With the defaults and small values that is about 145 MB; with 50 clients writing 1 MB values, about 245 MB. A client that pipelines without reading can hold another 64 MiB of replies.
 
 **Give a container at least twice that.** Its limit also counts file data that the kernel has yet to write to disk, and the kernel kills the server if both do not fit. With those 50 clients writing without pause, 512 MB was enough in every test and 256 MB was not. Setting `GOMEMLIMIT` did not prevent the kills, because it only covers the process.
 

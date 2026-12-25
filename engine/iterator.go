@@ -8,6 +8,7 @@ type record struct {
 	key, value []byte
 	expires    int64
 	tombstone  bool
+	owned      bool // value is a copy; only set by lookups
 }
 
 func (r *record) live(now int64) bool { return !r.tombstone && !expired(r.expires, now) }

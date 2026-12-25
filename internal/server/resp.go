@@ -7,6 +7,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // respLimits bounds one RESP request. Every length is checked against them
@@ -36,10 +37,60 @@ func (e protocolError) Error() string { return "Protocol error: " + string(e) }
 
 var errRequestTooLarge = protocolError("request too large")
 
-// readCommand reads one RESP array of bulk strings. It returns an empty slice
-// for an empty array or line, which Redis ignores. The returned slices are freshly
-// allocated and may be retained.
-func readCommand(r *bufio.Reader, lim respLimits) ([][]byte, error) {
+const (
+	// Arguments up to this size share a chunk of memory; larger ones get their own.
+	smallArg   = 1 << 10
+	chunkBytes = 16 << 10
+)
+
+var chunkPool = sync.Pool{New: func() any { return new([chunkBytes]byte) }}
+
+// commandReader reads RESP commands. Their arguments stay valid until the next
+// rewind or release.
+type commandReader struct {
+	r     *bufio.Reader
+	args  [][]byte
+	first *[chunkBytes]byte // from chunkPool, or nil
+	free  []byte            // rest of the current chunk
+}
+
+// rewind makes the memory of all commands read so far available again.
+func (cr *commandReader) rewind() {
+	if cr.first != nil {
+		cr.free = cr.first[:]
+	}
+}
+
+// release is rewind that holds on to nothing.
+func (cr *commandReader) release() {
+	if cr.first != nil {
+		chunkPool.Put(cr.first)
+		cr.first, cr.free = nil, nil
+	}
+}
+
+func (cr *commandReader) alloc(size int) []byte {
+	if size > smallArg {
+		return make([]byte, size)
+	}
+	if size > len(cr.free) {
+		if cr.first == nil {
+			cr.first = chunkPool.Get().(*[chunkBytes]byte)
+			cr.free = cr.first[:]
+		} else {
+			cr.free = make([]byte, chunkBytes) // the commands so far keep theirs
+		}
+	}
+	b := cr.free[:size:size]
+	cr.free = cr.free[size:]
+	return b
+}
+
+// read reads one RESP array of bulk strings. It returns an empty slice for an
+// empty array or line, which Redis ignores. The slice itself, unlike what is in
+// it, is reused by the next read.
+func (cr *commandReader) read(lim respLimits) ([][]byte, error) {
+	r := cr.r
 	marker, err := r.ReadByte()
 	if err != nil {
 		return nil, err
@@ -69,7 +120,11 @@ func readCommand(r *bufio.Reader, lim respLimits) ([][]byte, error) {
 		return nil, nil
 	}
 
-	args := make([][]byte, 0, min(n, 16))
+	if cap(cr.args) > 64 {
+		cr.args = nil
+	}
+	clear(cr.args[:cap(cr.args)]) // may refer to large values
+	args := cr.args[:0]
 	var total int64
 	for range n {
 		marker, err := r.ReadByte()
@@ -95,18 +150,35 @@ func readCommand(r *bufio.Reader, lim respLimits) ([][]byte, error) {
 		if total += size + argOverhead; total > lim.total {
 			return nil, errRequestTooLarge
 		}
-		arg, err := readBulk(r, int(size))
+		arg, err := cr.readBulk(int(size))
 		if err != nil {
 			return nil, noEOF(err)
 		}
 		args = append(args, arg)
 	}
+	cr.args = args
 	return args, nil
 }
 
 // readLength reads a decimal length terminated by CRLF.
 func readLength(r *bufio.Reader, invalid string) (int64, error) {
-	var digits [21]byte // enough for the longest int64 plus CR
+	const longest = 21 // an int64 plus CR
+	if line, _ := r.Peek(min(r.Buffered(), 8)); len(line) > 2 {
+		// Nearly always a few digits that are there already.
+		n := int64(0)
+		for i, b := range line {
+			if '0' <= b && b <= '9' && (n > 0 || i == 0) {
+				n = n*10 + int64(b-'0')
+				continue
+			}
+			if b == '\r' && i > 0 && i+1 < len(line) && line[i+1] == '\n' {
+				r.Discard(i + 2)
+				return n, nil
+			}
+			break
+		}
+	}
+	var digits [longest]byte
 	n := 0
 	for {
 		b, err := r.ReadByte()
@@ -134,9 +206,10 @@ func readLength(r *bufio.Reader, invalid string) (int64, error) {
 
 // readBulk reads size bytes and the CRLF after them. The buffer grows as data
 // arrives, so announcing a large value without sending it costs nothing.
-func readBulk(r *bufio.Reader, size int) ([]byte, error) {
+func (cr *commandReader) readBulk(size int) ([]byte, error) {
 	const firstChunk = 64 << 10
-	buf := make([]byte, min(size, firstChunk))
+	r := cr.r
+	buf := cr.alloc(min(size, firstChunk))
 	read := 0
 	for {
 		n, err := io.ReadFull(r, buf[read:])

@@ -12,7 +12,10 @@ import (
 	"net"
 	"os"
 	"runtime/debug"
+	"strings"
 	"time"
+
+	"github.com/AgnibhaRay/sider/v2/engine"
 )
 
 const (
@@ -38,6 +41,8 @@ var (
 type conn struct {
 	srv     *Server
 	raw     net.Conn // the socket; closing it never blocks
+	socket  socket   // raw again
+	peer    string   // its address
 	nc      net.Conn // raw, or TLS over it
 	r       *bufio.Reader
 	w       *bufio.Writer // over out
@@ -51,8 +56,13 @@ type conn struct {
 	quit    bool
 	sub     *subscriber // nil until the first SUBSCRIBE
 	subDone chan struct{}
-	buf     respBuf // reply under construction
-	flushed time.Time
+
+	buf    respBuf   // reply under construction
+	op     engine.Op // of the command that is being run
+	batch  *batch    // of commands that have not been run yet, or nil
+	filled bool      // the last read got as much as it asked for
+	now    time.Time // when the last command ended; zero if the client has been waited for since
+	oldest time.Time // since when there are replies in w
 }
 
 func (s *Server) startConn(raw net.Conn) {
@@ -78,7 +88,11 @@ func (s *Server) startConn(raw net.Conn) {
 		raw.Close()
 		return
 	}
-	c := &conn{srv: s, raw: raw, nc: raw, id: s.stats.connections.Add(1), authed: s.cfg.AuthToken == ""}
+	c := &conn{
+		srv: s, raw: raw, nc: raw, peer: raw.RemoteAddr().String(),
+		id: s.stats.connections.Add(1), authed: s.cfg.AuthToken == "",
+	}
+	c.socket.init(raw)
 	if !c.authed {
 		c.authBy = time.Now().Add(s.authTimeout)
 		c.waiting = s.unauthed.PushBack(c)
@@ -108,14 +122,14 @@ func (c *conn) serve() {
 		s.background.Done()
 	}()
 	defer c.finishWrites()
-	defer s.recovered("connection")
+	defer s.recovered("connection", "")
 
 	if t, ok := c.nc.(*tls.Conn); ok {
 		ctx, cancel := context.WithTimeout(s.ctx, handshakeTimeout)
 		err := t.HandshakeContext(ctx)
 		cancel()
 		if err != nil {
-			s.log.Debug("TLS handshake failed", "addr", c.addr(), "error", err)
+			s.log.Debug("TLS handshake failed", "addr", c.peer, "error", err)
 			return
 		}
 	}
@@ -133,7 +147,7 @@ func (c *conn) serve() {
 		case tlsHandshake:
 			// Not only a mistake: a web server can put commands in the session
 			// ticket that a browser repeats in its first message, in clear text.
-			s.log.Warn("closed a connection that speaks TLS to a port without TLS", "addr", c.addr())
+			s.log.Warn("closed a connection that speaks TLS to a port without TLS", "addr", c.peer)
 		default:
 			c.serveLines()
 		}
@@ -156,8 +170,6 @@ func (c *conn) leaveWaitingLocked() {
 	}
 }
 
-func (c *conn) addr() string { return c.raw.RemoteAddr().String() }
-
 // finishWrites sends what is still queued.
 func (c *conn) finishWrites() {
 	if c.sub == nil {
@@ -175,13 +187,24 @@ func (c *conn) finishWrites() {
 // the deadline set here cannot be lost.
 func (c *conn) interrupt() { c.raw.SetReadDeadline(time.Unix(1, 0)) }
 
-// connReader flushes replies before every read that may block. Replies to a
-// pipeline are therefore batched, yet never held back while waiting for input.
-// send flushes them too when a pipeline runs for longer than flushEvery.
+// connReader commits waiting writes and flushes replies before every read that may
+// block. Both are therefore batched for a pipeline, yet never held back while
+// waiting for input. send flushes replies too when a pipeline runs for longer than
+// flushEvery.
 type connReader struct{ c *conn }
 
 func (r connReader) Read(p []byte) (int, error) {
 	c := r.c
+	if c.batch != nil {
+		if n := c.readAhead(p); n > 0 {
+			c.filled = n == len(p)
+			return n, nil
+		}
+		if c.commit(); c.quit {
+			return 0, errShuttingDown
+		}
+	}
+	c.now = time.Time{}
 	if c.sub == nil {
 		if err := c.flush(); err != nil {
 			return 0, err
@@ -204,6 +227,7 @@ func (r connReader) Read(p []byte) (int, error) {
 			return 0, errShuttingDown
 		}
 		n, err := c.nc.Read(p)
+		c.filled = n == len(p)
 		// A client that was still being sent replies has not been idle for long
 		// enough. One that does not read them is cut off by the write timeout.
 		if n == 0 && receiving && errors.Is(err, os.ErrDeadlineExceeded) {
@@ -228,7 +252,6 @@ func (c *conn) flush() error {
 	if c.sub != nil {
 		return nil // its queue is always being sent
 	}
-	c.flushed = time.Now()
 	return c.w.Flush()
 }
 
@@ -265,9 +288,13 @@ func (w *replyWriter) Write(p []byte) (int, error) {
 		sent := 0
 		// A TLS connection is unusable after a write that timed out.
 		if w.c.nc == w.c.raw {
-			var err error
+			if sent = w.c.socket.write(p); sent == len(p) {
+				return sent, nil
+			}
 			w.c.raw.SetWriteDeadline(time.Now().Add(writePatience))
-			if sent, err = w.c.raw.Write(p); !errors.Is(err, os.ErrDeadlineExceeded) {
+			n, err := w.c.raw.Write(p[sent:])
+			if sent += n; !errors.Is(err, os.ErrDeadlineExceeded) {
+				w.c.raw.SetWriteDeadline(time.Time{}) // for socket.write
 				return sent, err
 			}
 		}
@@ -308,7 +335,7 @@ func (w patientWriter) Write(p []byte) (int, error) {
 	n, err := (&deadlineWriter{w.c.nc, s.cfg.WriteTimeout}).Write(p)
 	if errors.Is(err, os.ErrDeadlineExceeded) {
 		s.stats.stuckClients.Add(1)
-		s.log.Warn("closing a connection whose client does not read its replies", "addr", w.c.addr())
+		s.log.Warn("closing a connection whose client does not read its replies", "addr", w.c.peer)
 	}
 	return n, err
 }
@@ -346,16 +373,19 @@ func (c *conn) waitForSpace() bool {
 	return c.out.waitForSpace(limit)
 }
 
-// send queues a reply. p may be reused afterwards.
+// send queues the reply to a command that ended at c.now. p may be reused
+// afterwards.
 func (c *conn) send(p []byte) {
 	if c.sub != nil {
 		c.sub.out.reply(bytes.Clone(p))
 		return
 	}
+	if c.w.Buffered() == 0 {
+		c.oldest = c.now
+	}
 	_, err := c.w.Write(p)
-	if now := time.Now(); err == nil && now.Sub(c.flushed) > flushEvery {
+	if err == nil && c.now.Sub(c.oldest) > flushEvery {
 		err = c.w.Flush()
-		c.flushed = now
 	}
 	if err != nil {
 		c.quit = true
@@ -371,7 +401,7 @@ func (c *conn) subscriber(resp bool) *subscriber {
 		c.sub = &subscriber{
 			out:      newOutbox(c.srv.cfg.SubscriberQueueBytes, func() { c.raw.Close() }),
 			resp:     resp,
-			addr:     c.addr(),
+			addr:     c.peer,
 			channels: make(map[string]struct{}),
 		}
 		c.subDone = make(chan struct{})
@@ -396,7 +426,7 @@ func (c *conn) hangUp(msg string) {
 
 func (c *conn) serveLines() {
 	s := c.srv
-	session := &lineSession{addr: c.addr(), authed: c.authed, conn: c}
+	session := &lineSession{addr: c.peer, authed: c.authed, conn: c}
 	for !c.quit {
 		limit := unauthLine
 		if session.authed {
@@ -418,6 +448,7 @@ func (c *conn) serveLines() {
 			return
 		}
 		if reply, ok := s.execLine(session, line); ok {
+			c.now = time.Now()
 			c.send([]byte(reply + "\n"))
 		}
 	}
@@ -450,6 +481,9 @@ func readLine(r *bufio.Reader, limit int) (string, error) {
 
 func (c *conn) serveRESP() {
 	s := c.srv
+	commands := commandReader{r: c.r}
+	defer commands.release()
+	defer c.commit()
 	for !c.quit {
 		// Twice the value limit, so that a value slightly too large gets an
 		// ordinary error from the engine instead of a closed connection.
@@ -458,9 +492,15 @@ func (c *conn) serveRESP() {
 		if !c.authed {
 			limits = respLimits{unauthArgs, unauthBulk, unauthLine + unauthArgs*argOverhead}
 		}
-		args, err := readCommand(c.r, limits)
+		if c.batch == nil {
+			if commands.rewind(); c.r.Buffered() == 0 {
+				commands.release() // an idle connection should not hold memory
+			}
+		}
+		args, err := commands.read(limits)
 		var malformed protocolError
 		if errors.As(err, &malformed) {
+			c.commit()
 			c.buf = c.buf[:0]
 			c.buf.fail("ERR " + malformed.Error())
 			c.hangUp(string(c.buf))
@@ -475,21 +515,14 @@ func (c *conn) serveRESP() {
 		if !c.waitForSpace() {
 			return
 		}
-		c.buf = c.buf[:0]
 		c.execRESP(args)
-		if len(c.buf) > 0 {
-			c.send(c.buf)
-		}
-		if cap(c.buf) > 64<<10 {
-			c.buf = nil
-		}
 	}
 }
 
 // recovered stops a panic from taking the process down. Use it with defer.
-func (s *Server) recovered(where string) {
+func (s *Server) recovered(where, what string) {
 	if r := recover(); r != nil {
 		s.stats.panics.Add(1)
-		s.log.Error("panic", "in", where, "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
+		s.log.Error("panic", "in", strings.TrimSpace(where+" "+what), "panic", fmt.Sprint(r), "stack", string(debug.Stack()))
 	}
 }
