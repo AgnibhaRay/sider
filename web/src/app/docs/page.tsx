@@ -1,5 +1,6 @@
 import React from "react";
 import Link from "next/link";
+import { Analytics } from "@vercel/analytics/next";
 import { CloudFooter } from "@/components/cloud/CloudFooter";
 import { CloudPageHeader } from "@/components/cloud/CloudPageHeader";
 import { CloudStrip } from "@/components/cloud/CloudStrip";
@@ -32,6 +33,7 @@ export default function DocsPage() {
         <DocsSection asPage />
       </main>
       <CloudFooter />
+      <Analytics />
     </div>
   );
 }
