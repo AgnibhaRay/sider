@@ -12,6 +12,7 @@
   "dependencies": {
     "@clerk/nextjs": "^7.9.7",
     "@clerk/themes": "^2.4.57",
+    "@vercel/analytics": "^2.0.1",
     "next": "16.5.3",
     "react": "19.2.8",
     "react-dom": "19.2.8"

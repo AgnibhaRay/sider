@@ -3,6 +3,8 @@ import { Hanken_Grotesk, Source_Serif_4 } from "next/font/google";
 import { benchmarks } from "@/data/benchmarks";
 import { REPO_URL, SITES } from "@/lib/site";
 import { Boxkeel } from "../Boxkeel";
+import { Hat, Lights, SnowCap, SnowSwitch, Wood } from "../christmas/Decorations";
+import { Snow } from "../christmas/Snow";
 import { SiderLogo } from "../SiderLogo";
 import { BenchmarkTable, MixedChart, mixedRatio } from "./BenchmarkTable";
 import { GetStarted } from "./GetStarted";
@@ -64,9 +66,11 @@ export function ReleasePage() {
       <a href="#main" className={styles.skip}>
         Skip to the announcement
       </a>
+      <Snow />
       <header className={styles.header}>
         <a href="#top" className={styles.brand} aria-label="Sider home">
           <SiderLogo size={30} />
+          <Hat />
           <span>Sider</span>
         </a>
         <p className={styles.from}>
@@ -84,7 +88,8 @@ export function ReleasePage() {
         </a>
       </header>
 
-      <main id="main">
+      <main id="main" className={styles.main}>
+        <Lights />
         <div className={styles.hero}>
           <p className={styles.meta}>
             Release <time dateTime="2026-12-25">December 25, 2026</time>
@@ -97,13 +102,21 @@ export function ReleasePage() {
           <div className={styles.actions}>
             <a href="#get-started" className={styles.button}>
               Get started
+              <SnowCap height={7} drip={3} seed={3} inset={7} />
             </a>
             <a href={REPO_URL} className={styles.buttonQuiet}>
               View on GitHub
+              <SnowCap height={6} drip={2} seed={8} inset={8} />
             </a>
           </div>
         </div>
 
+        <div className={styles.ledge}>
+          <div className={styles.grove}>
+            <Wood clear={0.66} seed={21} />
+          </div>
+          <SnowCap height={22} drip={9} seed={5} inset={16} />
+        </div>
         <HeroVideo />
 
         <article className={styles.article}>
@@ -269,6 +282,9 @@ export function ReleasePage() {
       </main>
 
       <footer className={styles.footer}>
+        <Wood />
+        <SnowCap height={14} drip={7} seed={12} />
+        <Snow inside />
         <div>
           <a href="#top" className={styles.brand} aria-label="Back to the top">
             <SiderLogo size={30} inverted />
@@ -299,6 +315,7 @@ export function ReleasePage() {
         </p>
         <p>&copy; {new Date().getFullYear()} Agnibha Ray. Open source under the MIT licence.</p>
       </footer>
+      <SnowSwitch />
     </div>
   );
 }
