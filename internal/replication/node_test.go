@@ -60,6 +60,7 @@ type member struct {
 	serving  sync.WaitGroup
 	down     atomic.Bool
 	logs     *bytes.Buffer
+	saving   func(st *state) // called before the state is saved, if set
 }
 
 type syncWriter struct {
@@ -158,6 +159,9 @@ func (m *member) start() error {
 		return err
 	}
 	m.opts.DB, m.opts.FS = db, m.disk
+	if m.saving != nil {
+		m.opts.FS = hookFS{m.disk, m.saving}
+	}
 	node, err := Open(m.opts)
 	if err != nil {
 		db.Close()
@@ -428,6 +432,9 @@ func TestPromoteAgain(t *testing.T) {
 	a.put("k", "a at last")
 	waitFor(t, a, b)
 	waitFor(t, a, c)
+	if s := a.node.Status(); c.node.Status().Epoch != s.Epoch || c.node.Status().Term != 3 {
+		t.Errorf("a replica that was connected all the time does not know of the promotion: %+v, %+v", s, c.node.Status())
+	}
 	if len(kept(b)) != 1 || len(kept(c)) != 0 || c.node.Status().Primary.Copies != 0 {
 		t.Errorf("b kept %v, c kept %v and got %d copies", kept(b), kept(c), c.node.Status().Primary.Copies)
 	}
@@ -767,7 +774,7 @@ func (c *cluster) wait() {
 	ctx, cancel := context.WithTimeout(bg, time.Duration(c.rng.Intn(200))*time.Millisecond)
 	defer cancel()
 	last := c.primary.db.Stats().LastSequence
-	if n := c.primary.node.Wait(ctx, last, 2); n >= 2 {
+	if n := c.primary.node.Wait(ctx, last, 2); n >= 2 && c.primary.engine.Sync == engine.SyncAlways {
 		c.safe = last
 		c.logf("both have %d", last)
 	}
@@ -788,7 +795,10 @@ func (c *cluster) restart(m *member) {
 	}
 	c.logf("%s restarts (power failure %v), and was at %v", m.name, power, was)
 	if _, is, _ := c.contents(m); m == c.primary && is != was {
-		c.fatalf("%s was at %v and is at %v", m.name, was, is)
+		if !power || m.engine.Sync == engine.SyncAlways || is.seq > was.seq {
+			c.fatalf("%s was at %v and is at %v", m.name, was, is)
+		}
+		c.logf("  and has lost what came after %v", is)
 	}
 }
 
@@ -841,6 +851,55 @@ func (c *cluster) replace() {
 	}
 }
 
+func newCluster(t *testing.T, rng *rand.Rand) *cluster {
+	c := &cluster{t: t, rng: rng, history: map[position]map[string]string{{}: {}}}
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("history:\n%s", strings.Join(c.trace, "\n"))
+		}
+	})
+	return c
+}
+
+// A former primary gets a copy of the new one, and its power fails at any moment of
+// that. Whatever it has afterwards, it has to know what it is.
+func TestPowerFailsWhileReplaced(t *testing.T) {
+	finished := false
+	for after := int64(0); !finished; after++ {
+		t.Run(fmt.Sprint(after), func(t *testing.T) {
+			c := newCluster(t, rand.New(rand.NewSource(after)))
+			a, b := newMember(t, "a"), newMember(t, "b")
+			b.opts.Primary = a.addr()
+			c.members, c.primary = []*member{a.mustStart(), b.mustStart()}, a
+			eventually(t, "it knows that it is in a group", func() bool { return a.node.Status().Term > 0 })
+			c.write(a, 20)
+			waitFor(t, a, b)
+			must(t, b.node.Promote())
+			c.write(b, 20)
+			c.write(a, 100)
+
+			a.disk.SetCrashPoint(a.disk.Ops() + 1 + after)
+			err := a.node.Follow(b.addr())
+			eventually(t, "it follows or its power fails", func() bool {
+				finished = !a.disk.Crashed() && err == nil && a.node.Status().Primary.State == StateFollowing
+				return finished || a.disk.Crashed()
+			})
+			image := a.disk.Crash(c.rng)
+			a.stop()
+			a.disk = image
+			a.mustStart()
+			_, is, ok := c.contents(a)
+			c.logf("a is at %v (readable: %v)", is, ok)
+			if a.node.IsReplica() {
+				waitFor(t, b, a)
+				c.contents(a)
+			} else if err == nil {
+				t.Error("it has forgotten that it follows another")
+			}
+		})
+	}
+}
+
 func TestTortureCluster(t *testing.T) {
 	seeds, first := int64(12), int64(1)
 	if s := os.Getenv("SIDER_TORTURE_SEED"); s != "" {
@@ -851,16 +910,13 @@ func TestTortureCluster(t *testing.T) {
 	for seed := first; (seed < first+seeds || time.Now().Before(deadline)) && !t.Failed(); seed++ {
 		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
 			rng := rand.New(rand.NewSource(seed))
-			c := &cluster{t: t, rng: rng, history: map[position]map[string]string{{}: {}}}
-			t.Cleanup(func() {
-				if t.Failed() {
-					t.Logf("history:\n%s", strings.Join(c.trace, "\n"))
-				}
-			})
+			c := newCluster(t, rng)
+			sync := []engine.SyncMode{engine.SyncAlways, engine.SyncAlways, engine.SyncInterval, engine.SyncNever}[rng.Intn(4)]
 			for _, name := range []string{"a", "b", "c"} {
 				m := newMember(t, name)
 				m.opts.LogBytes = []int64{1, 5000, 1 << 20}[rng.Intn(3)]
 				m.engine.MemtableBytes = 1000 + rng.Int63n(10000)
+				m.engine.Sync, m.engine.SyncInterval = sync, 10*time.Millisecond
 				if len(c.members) > 0 {
 					m.opts.Primary = c.members[0].addr()
 				}
