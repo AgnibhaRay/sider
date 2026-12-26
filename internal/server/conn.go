@@ -56,6 +56,9 @@ type conn struct {
 	quit    bool
 	sub     *subscriber // nil until the first SUBSCRIBE
 	subDone chan struct{}
+	// The arguments of REPLICATE. After that the connection belongs to a replica.
+	replicate []string
+	released  bool
 
 	buf    respBuf   // reply under construction
 	op     engine.Op // of the command that is being run
@@ -114,12 +117,7 @@ func (c *conn) serve() {
 	s := c.srv
 	defer func() {
 		c.nc.Close()
-		s.mu.Lock()
-		delete(s.conns, c)
-		c.leaveWaitingLocked()
-		s.mu.Unlock()
-		s.stats.clients.Add(-1)
-		s.background.Done()
+		c.release()
 	}()
 	defer c.finishWrites()
 	defer s.recovered("connection", "")
@@ -143,7 +141,9 @@ func (c *conn) serve() {
 			c.r.Discard(1)
 			continue
 		case '*':
-			c.serveRESP()
+			if c.serveRESP(); c.replicate != nil {
+				c.serveReplica()
+			}
 		case tlsHandshake:
 			// Not only a mistake: a web server can put commands in the session
 			// ticket that a browser repeats in its first message, in clear text.
@@ -153,6 +153,21 @@ func (c *conn) serve() {
 		}
 		return
 	}
+}
+
+// release makes the connection no longer count as a client.
+func (c *conn) release() {
+	if c.released {
+		return
+	}
+	c.released = true
+	s := c.srv
+	s.mu.Lock()
+	delete(s.conns, c)
+	c.leaveWaitingLocked()
+	s.mu.Unlock()
+	s.stats.clients.Add(-1)
+	s.background.Done()
 }
 
 // authenticated lifts the restrictions on clients that have not authenticated.

@@ -53,7 +53,7 @@ func (n *Node) follow(addr string) {
 	ctx, cancel := context.WithCancel(n.ctx)
 	f := &follower{
 		n: n, addr: addr, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1),
-		st: PrimaryStatus{Addr: addr, State: stateConnecting}, complete: time.Now(),
+		st: PrimaryStatus{Addr: addr, State: StateConnecting}, complete: time.Now(),
 	}
 	n.mu.Lock()
 	n.follower = f
@@ -76,7 +76,7 @@ func (f *follower) status(applied uint64) PrimaryStatus {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	st := f.st
-	if st.State == stateFollowing && applied >= st.Sequence && time.Since(st.LastContact) < 5*f.n.opts.pingEvery {
+	if st.State == StateFollowing && applied >= st.Sequence && time.Since(st.LastContact) < 5*f.n.opts.pingEvery {
 		return st
 	}
 	st.LagSeconds = max(0, time.Since(f.complete).Seconds())
@@ -104,7 +104,7 @@ func (f *follower) compare() {
 	confirmed := f.confirmed.Load()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.st.State == stateFollowing && !f.marked.IsZero() && confirmed >= f.mark {
+	if f.st.State == StateFollowing && !f.marked.IsZero() && confirmed >= f.mark {
 		f.complete, f.marked = f.marked, time.Time{}
 	}
 }
@@ -120,8 +120,8 @@ func (f *follower) run(ctx context.Context) {
 		}
 		followed := false
 		f.set(func(st *PrimaryStatus) {
-			followed = st.State == stateFollowing
-			st.State, st.Error = stateConnecting, err.Error()
+			followed = st.State == StateFollowing
+			st.State, st.Error = StateConnecting, err.Error()
 		})
 		if followed {
 			backoff, reported = minBackoff, ""
@@ -220,13 +220,13 @@ func (f *follower) connect(ctx context.Context) error {
 			return err
 		}
 	} else {
-		f.set(func(st *PrimaryStatus) { st.State = stateCopying })
+		f.set(func(st *PrimaryStatus) { st.State = StateCopying })
 		if err := f.receive(ctx, frames, theirs); err != nil {
 			return fmt.Errorf("receive a copy: %w", err)
 		}
 	}
 	f.confirm()
-	f.set(func(st *PrimaryStatus) { st.State, st.Error = stateFollowing, "" })
+	f.set(func(st *PrimaryStatus) { st.State, st.Error = StateFollowing, "" })
 	n.log.Info("replication: following", "primary", f.addr, "sequence", n.db.Stats().LastSequence, "copied", reply == replySnapshot)
 
 	for {

@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/AgnibhaRay/sider/v2/engine"
+	"github.com/AgnibhaRay/sider/v2/internal/replication"
 )
 
 // Store is the part of *engine.DB the server uses.
@@ -49,14 +50,15 @@ type Store interface {
 type Config struct {
 	Name          string
 	Version       string
-	AuthToken     string        // empty disables authentication
-	MaxClients    int           // per listener; default 10000
-	IdleTimeout   time.Duration // 0 = none; never applies to subscribers
-	CORSOrigins   []string      // browser origins allowed to use the HTTP API; "*" = any
-	MemtableLimit int           // only reported in stats
-	SyncMode      string        // only reported in INFO
-	TLS           *tls.Config   // enables TLS on both listeners
-	Backups       *BackupDir    // nil disables BACKUP and /api/backup; the caller closes it after Shutdown
+	AuthToken     string            // empty disables authentication
+	MaxClients    int               // per listener; default 10000
+	IdleTimeout   time.Duration     // 0 = none; never applies to subscribers
+	CORSOrigins   []string          // browser origins allowed to use the HTTP API; "*" = any
+	MemtableLimit int               // only reported in stats
+	SyncMode      string            // only reported in INFO
+	TLS           *tls.Config       // enables TLS on both listeners
+	Backups       *BackupDir        // nil disables BACKUP and /api/backup; the caller closes it after Shutdown
+	Replication   *replication.Node // nil turns it off; the caller closes it after Shutdown
 	Logger        *slog.Logger
 
 	// Largest accepted key and value. They must be at least the engine's own
@@ -236,7 +238,8 @@ func (s *Server) acceptTCP(l net.Listener) error {
 }
 
 // Shutdown stops accepting, lets running commands finish until ctx is done, then
-// cuts the remaining connections. It returns ctx.Err() if it had to.
+// cuts the remaining connections. It returns ctx.Err() if it had to. Otherwise the
+// connected replicas get what they still lack.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closing = true
@@ -275,6 +278,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		case <-time.After(2 * time.Second):
 		}
 		return ctx.Err()
+	}
+	if s.cfg.Replication != nil {
+		s.cfg.Replication.Drain(ctx)
 	}
 	return webErr
 }
@@ -333,6 +339,7 @@ func absent(err error) bool {
 var clientErrors = []error{
 	engine.ErrNotFound, engine.ErrClosed, engine.ErrCorrupt, engine.ErrReadOnly, engine.ErrStorage,
 	engine.ErrKeyTooLarge, engine.ErrValueTooLarge, engine.ErrEmptyKey, engine.ErrNotInteger, engine.ErrOverflow,
+	engine.ErrReplica, engine.ErrLoading,
 	errBackupsOff, errBackupName, errBackupExists, errBackupRunning, errShuttingDown,
 	errBackupFailed, // last: it wraps the cause, which is more useful if it is one of the above
 }

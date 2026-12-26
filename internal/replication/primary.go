@@ -72,9 +72,9 @@ type session struct {
 
 func (s *session) state() string {
 	if s.acked.Load() < s.base.Load() {
-		return stateCopying
+		return StateCopying
 	}
-	return stateFollowing
+	return StateFollowing
 }
 
 // Serve sends the log to a replica that has sent REPLICATE with the given
@@ -451,7 +451,7 @@ func (n *Node) Wait(ctx context.Context, seq uint64, want int) int {
 		n.mu.Lock()
 		have := 0
 		for _, s := range n.sessions {
-			if s.state() == stateFollowing && s.acked.Load() >= seq {
+			if s.state() == StateFollowing && s.acked.Load() >= seq {
 				have++
 			}
 		}
@@ -479,7 +479,7 @@ func (n *Node) Drain(ctx context.Context) {
 	n.mu.Lock()
 	following := 0
 	for _, s := range n.sessions {
-		if s.state() == stateFollowing {
+		if s.state() == StateFollowing {
 			following++
 		}
 	}

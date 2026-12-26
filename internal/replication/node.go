@@ -327,6 +327,12 @@ func (n *Node) Follow(addr string) error {
 	return nil
 }
 
+// What Forget returns.
+var (
+	ErrUnknownReplica = errors.New("replication: there is no such replica")
+	ErrConnected      = errors.New("replication: that replica is connected")
+)
+
 // Forget removes a replica that is not connected from the record.
 func (n *Node) Forget(node string) error {
 	n.changing.Lock()
@@ -337,10 +343,10 @@ func (n *Node) Forget(node string) error {
 		n.members++
 		n.mu.Unlock()
 		if !slices.ContainsFunc(st.Replicas, func(r Replica) bool { return r.Node == node }) {
-			return errors.New("replication: there is no such replica")
+			return ErrUnknownReplica
 		}
 		if connected {
-			return errors.New("replication: that replica is connected")
+			return ErrConnected
 		}
 		st.forget(node)
 		return nil
@@ -367,7 +373,7 @@ type PrimaryStatus struct {
 	Addr string `json:"addr"`
 	Node string `json:"node,omitempty"`
 	Name string `json:"name,omitempty"`
-	// State is "connecting", "copying" or "following".
+	// State is StateConnecting, StateCopying or StateFollowing.
 	State string `json:"state"`
 	// Loaded is false until there is data that can be read.
 	Loaded      bool      `json:"loaded"`
@@ -382,8 +388,8 @@ type PrimaryStatus struct {
 // ReplicaStatus is a known replica.
 type ReplicaStatus struct {
 	Replica
-	// State is "offline", "copying" or "following". On a replica it is empty, because
-	// only the primary knows.
+	// State is StateOffline, StateCopying or StateFollowing. On a replica it is empty,
+	// because only the primary knows.
 	State string `json:"state,omitempty"`
 	// Behind is how many operations of the primary it has not confirmed.
 	Behind uint64 `json:"behind"`
@@ -401,7 +407,7 @@ func (n *Node) Status() Status {
 	s.Node, s.Term, s.HighestTerm, s.Epoch = n.state.Node, n.state.History.term(), n.state.highestTerm(), n.state.History.at(last)
 	if n.state.Primary != "" {
 		s.Role = "replica"
-		p := PrimaryStatus{Addr: n.state.Primary, State: stateConnecting}
+		p := PrimaryStatus{Addr: n.state.Primary, State: StateConnecting}
 		if n.follower != nil {
 			p = n.follower.status(last)
 		}
@@ -411,7 +417,7 @@ func (n *Node) Status() Status {
 	for _, r := range n.state.Replicas {
 		known := ReplicaStatus{Replica: r}
 		if s.Role == "primary" {
-			known.State = stateOffline
+			known.State = StateOffline
 			if session := n.sessions[r.Node]; session != nil {
 				known.State = session.state()
 				known.Sequence, known.LastSeen = session.acked.Load(), time.Now()
@@ -433,9 +439,10 @@ func (n *Node) IsReplica() bool {
 	return n.state != nil && n.state.Primary != ""
 }
 
+// States of a replica.
 const (
-	stateConnecting = "connecting"
-	stateOffline    = "offline"
-	stateCopying    = "copying"
-	stateFollowing  = "following"
+	StateConnecting = "connecting"
+	StateOffline    = "offline"
+	StateCopying    = "copying"
+	StateFollowing  = "following"
 )

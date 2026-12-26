@@ -11,6 +11,9 @@
 
 ### Added
 
+* **Replication.** `--replica-of host:port` makes a server a read-only replica that follows a primary, and `REPLICAOF NO ONE` promotes it. The primary keeps a record of all replicas, `GET /api/replication`. Replicas that were away continue where they were. New commands: `REPLICAOF`, `SLAVEOF`, `ROLE`, `WAIT`, `REPLICATION`. There is no automatic failover. See [docs/REPLICATION.md](docs/REPLICATION.md).
+* `INFO` over RESP has a replication section, in the form that tools for Redis expect.
+* `engine`: `ReadLog`, `Apply`, `Snapshot`, `Install`, `SetMode` and `KeepLog`, on which replication is built.
 * `engine`: `Run` does many operations with one sync, and `View` is `Get` without copying the value. `Options.CacheBytes`, `Stats.CacheBytes` and `Stats.BlockReads`.
 
 ## 2.2.0 (2026-12-25)

@@ -224,7 +224,7 @@ func waitFor(t testing.TB, a, b *member) {
 	t.Helper()
 	eventually(t, b.name+" has everything of "+a.name, func() bool {
 		s := b.node.Status()
-		return s.Primary != nil && s.Primary.State == stateFollowing && s.Sequence == a.db.Stats().LastSequence
+		return s.Primary != nil && s.Primary.State == StateFollowing && s.Sequence == a.db.Stats().LastSequence
 	})
 	want, err := dump(a.db)
 	must(t, err)
@@ -283,7 +283,7 @@ func TestFollow(t *testing.T) {
 	b.mustStart()
 	waitFor(t, a, b)
 	a.stop()
-	eventually(t, "the replica notices", func() bool { return b.node.Status().Primary.State == stateConnecting })
+	eventually(t, "the replica notices", func() bool { return b.node.Status().Primary.State == StateConnecting })
 	if s := b.node.Status().Primary; s.Error == "" || !s.Loaded {
 		t.Errorf("without the primary: %+v", s)
 	}
@@ -302,7 +302,7 @@ func TestFollow(t *testing.T) {
 
 	eventually(t, "both know each other", func() bool {
 		s, r := a.node.Status(), b.node.Status()
-		return len(s.Replicas) == 1 && s.Replicas[0].State == stateFollowing && s.Replicas[0].Behind == 0 &&
+		return len(s.Replicas) == 1 && s.Replicas[0].State == StateFollowing && s.Replicas[0].Behind == 0 &&
 			s.Replicas[0].Name == "b" && s.Replicas[0].Addr == b.addr() && s.Role == "primary" && r.Role == "replica" &&
 			len(r.Replicas) == 1 && r.Replicas[0].Name == "b" && r.Primary.Name == "a" && r.Primary.Addr == a.addr() &&
 			r.Primary.LagSeconds == 0 && s.Term == 1 && r.Term == 1 && s.Epoch == r.Epoch
@@ -315,7 +315,7 @@ func TestPrimaryRemembersReplicas(t *testing.T) {
 	waitFor(t, a, b)
 	node := b.node.Status().Node
 	b.stop()
-	eventually(t, "it is offline", func() bool { return a.node.Status().Replicas[0].State == stateOffline })
+	eventually(t, "it is offline", func() bool { return a.node.Status().Replicas[0].State == StateOffline })
 	a.put("k", "2")
 	a.stop()
 	a.mustStart()
@@ -896,7 +896,7 @@ func TestTortureCluster(t *testing.T) {
 					if strings.Contains(s.Error, "promote it again") {
 						must(t, c.primary.node.Promote())
 					}
-					return s.State == stateFollowing
+					return s.State == StateFollowing
 				})
 				waitFor(t, c.primary, m)
 				if _, is, ok := c.contents(m); !ok || is != at(c.primary) {

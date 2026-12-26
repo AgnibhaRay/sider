@@ -190,17 +190,20 @@ func (s *Supervisor) waitHealthy(ctx context.Context, rec record, healthy chan<-
 }
 
 // childEnv passes the token out of sight of process listings, and keeps the
-// supervisor's own secret from the children. A backup directory belongs to one
-// server, so the children cannot all inherit it.
+// supervisor's own secret from the children. A backup directory and a place in a
+// replication group belong to one server, so the children cannot all inherit them.
+// Replication is off, because REPLICAOF would let whoever has a token make this
+// machine connect to any address that it can reach.
 func childEnv(token string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		if !strings.HasPrefix(kv, "SIDER_CLOUD_") && !strings.HasPrefix(kv, "SIDER_AUTH_TOKEN") &&
-			!strings.HasPrefix(kv, "SIDER_BACKUP_DIR=") {
+			!strings.HasPrefix(kv, "SIDER_BACKUP_DIR=") && !strings.HasPrefix(kv, "SIDER_REPLICA") &&
+			!strings.HasPrefix(kv, "SIDER_ADVERTISE=") {
 			env = append(env, kv)
 		}
 	}
-	return append(env, "SIDER_AUTH_TOKEN="+token)
+	return append(env, "SIDER_AUTH_TOKEN="+token, "SIDER_REPLICATION=false")
 }
 
 func listening(addr string) bool {

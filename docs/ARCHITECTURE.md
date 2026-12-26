@@ -9,6 +9,7 @@ This document is the contract. Code that disagrees with it is a bug in one of th
 | `main.go` | Server binary. Must stay buildable as `go build -o sider main.go` (single file; PulseNode's CI does this from a fresh clone). |
 | `engine/` | Embeddable storage engine. Standard library only. |
 | `internal/vfs/` | Filesystem seam: `OS()`, plus fault-injecting and power-loss-simulating filesystems for tests. |
+| `internal/replication/` | Keeps replicas up to date: roles, history, record of the group, both ends of the connection. |
 | `internal/testport/` | Picks ports for tests. |
 | `internal/server/` | TCP (line protocol + RESP2), HTTP gateway, pub/sub, metrics. |
 | `client/` | Go client. Standard library only, speaks RESP2. |
@@ -84,6 +85,20 @@ With `--backup-dir` the server offers this as `BACKUP [name]` and `POST /api/bac
 
 A database without an id, which is what a backup is, refuses to open if there are segments at its WAL path.
 
+## Replication
+
+[REPLICATION.md](REPLICATION.md) has the guarantees and describes how it works. What the engine contributes:
+
+* `ReadLog(after)` reads the records of the WAL as they are, from any sequence that is still there, and waits for more. It returns a record only once it is durable to the level of the sync mode. Segments that a reader still needs are kept until it has caught up once; apart from that, `KeepLogBytes` says how much of the log outlives its flush.
+* `Apply(records)` writes such records to the WAL of a replica unchanged, so that both have the same sequence numbers. A record that does not follow the last one is refused.
+* `Snapshot(dir)` is a `Checkpoint` together with a reader of the log from exactly that point.
+* `Install(dir)` replaces everything by a checkpoint. The commit is the manifest, as for a flush. Readers see all of the old or all of the new. A failure can leave either, so whoever calls it has to note beforehand that the origin of the data is uncertain.
+* `SetMode`: a `Replica` refuses writes with `ErrReplica`; a `LoadingReplica` refuses reads too, with `ErrLoading`.
+
+`<dir>/REPLICATION` holds the state of the node as JSON followed by a line with its CRC, and is replaced atomically. A database that has never been part of a group has no such file, keeps no extra log and begins no epochs. The directories `incoming` and `outgoing-*` are copies in transit and are removed at the start; `replaced-*` are databases that were replaced although they had something that the primary lacked, and are never removed.
+
+Frames after the answer to `REPLICATE` are `type(u8) | length(u32) | crc32c(u32) | payload`, in both directions. The version is the first argument of `REPLICATE`; a primary refuses one that it does not know.
+
 ## Upgrading from v2.1 and earlier
 
 Old data had no checksums or headers: a WAL at exactly `<walpath>` and tables named `sstable_<nanos>[_compacted].db`. `Open` detects them, converts them to the new format, commits the manifest, and only then moves the originals to `<dir>/legacy-backup/`. An interrupted conversion restarts from the originals. Records are length-validated; a WAL that ends mid-record is recovered up to that point and the remainder is reported. The upgrade is one-way: to go back, restore the backup.
@@ -108,7 +123,7 @@ An empty key and `CLEAR` with an empty prefix are errors.
 
 ### RESP2
 
-Any Redis client works for: `AUTH HELLO PING ECHO QUIT SELECT(0) CLIENT COMMAND INFO DBSIZE GET SET(EX PX EXAT PXAT NX XX KEEPTTL GET IFEQ) SETNX SETEX PSETEX MGET MSET DEL UNLINK DELIFEQ EXISTS EXPIRE PEXPIRE EXPIREAT PEXPIREAT PERSIST TTL PTTL INCR DECR INCRBY DECRBY STRLEN TYPE KEYS SCAN(MATCH COUNT TYPE) SUBSCRIBE UNSUBSCRIBE PUBLISH`, plus Sider's `CLEAR prefix`, `COMPACT` and `BACKUP [name]`. Pipelining is supported, within the limit below. Empty lines between commands are ignored. Unknown commands return `ERR unknown command`. `HELLO 3` returns `NOPROTO`. Most clients then fall back to RESP2; node-redis 6 does not and needs `RESP: 2` in its options.
+Any Redis client works for: `AUTH HELLO PING ECHO QUIT SELECT(0) CLIENT COMMAND INFO DBSIZE GET SET(EX PX EXAT PXAT NX XX KEEPTTL GET IFEQ) SETNX SETEX PSETEX MGET MSET DEL UNLINK DELIFEQ EXISTS EXPIRE PEXPIRE EXPIREAT PEXPIREAT PERSIST TTL PTTL INCR DECR INCRBY DECRBY STRLEN TYPE KEYS SCAN(MATCH COUNT TYPE) SUBSCRIBE UNSUBSCRIBE PUBLISH`, plus Sider's `CLEAR prefix`, `COMPACT` and `BACKUP [name]`, and for replication `REPLICAOF SLAVEOF ROLE WAIT REPLICATION` (and `REPLICATE`, which only replicas send). `ROLE`, `WAIT` and the replication section of `INFO` have the form that Redis gives them. A replica answers writes with `READONLY`, and everything with `LOADING` until it has data. Pipelining is supported, within the limit below. Empty lines between commands are ignored. Unknown commands return `ERR unknown command`. `HELLO 3` returns `NOPROTO`. Most clients then fall back to RESP2; node-redis 6 does not and needs `RESP: 2` in its options.
 
 `internal/server/redis_test.go` compares replies, errors included, with a real `redis-server` and lists the intended differences. Beyond unsupported commands: the empty key is refused, `EXPIRE` has no `NX`/`XX`/`GT`/`LT`, and `PING` works before authentication.
 
@@ -129,4 +144,5 @@ Pub/sub is at-most-once and in memory. A subscriber that falls too far behind is
 * Request sizes and connection counts are bounded. `--max-clients` is lowered at startup if the limit on open files would leave the engine fewer than 256. Idle time is unlimited unless `--idle-timeout` is set.
 * A TCP client that has not authenticated has 30 seconds to do so, and at most 16 KiB per command and of waiting replies. When all connections are taken, a new one replaces the oldest that has not authenticated. An HTTP request without a valid `Authorization` header may have a body of 16 KiB; only `/api/exec` accepts one at all, because the token may be inside.
 * Browsers get no CORS access unless origins are configured. Without a token, HTTP requests with an `Origin` that is not configured are refused, and so are requests to a loopback address whose `Host` is a name other than `localhost` (DNS rebinding). `/health` and `/ready` are exempt.
-* TLS is available on both listeners.
+* TLS is available on both listeners, and for the connection of a replica to its primary, which verifies the certificate.
+* Whoever has the token can use `REPLICAOF`, which makes the server connect to any address and send it the token. `--replication=false` turns that off; sider-cloud does so for its databases.
