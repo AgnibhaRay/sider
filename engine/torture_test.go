@@ -534,8 +534,8 @@ func (h *torture) batch() {
 			Set: got.Set, ReturnOld: got.ReturnOld, At: got.At, Delta: got.Delta,
 		}
 		bad := got.Err != nil && h.excused(got.Err)
-		if bad && !nothing {
-			continue
+		if bad && (!nothing || !errors.Is(got.Err, ErrStorage)) {
+			continue // the second is one that could not read what it needed
 		}
 		next := maps.Clone(state)
 		next.apply(&want, now)
@@ -920,6 +920,25 @@ func TestTortureCrashChain(t *testing.T) {
 		}
 		h.open(0)
 		h.keepsWorking()
+	})
+}
+
+// Some operations of a batch cannot read what they need, and then the power goes
+// while the others are written.
+func TestTortureBatchUnreadable(t *testing.T) {
+	forSeeds(t, 200, func(t *testing.T, seed int64) {
+		h := newTorture(t, seed, SyncMode(seed%3))
+		h.open(0)
+		for range 25 {
+			h.write()
+		}
+		h.flush()
+		h.fault = h.ffs.Add(vfs.FaultRule{Op: vfs.OpRead, Path: "*.sst"})
+		h.disk.SetCrashPoint(h.disk.Ops() + 1 + h.rng.Int63n(4))
+		for i := 0; i < 5 && !h.disk.Crashed(); i++ {
+			h.batch()
+		}
+		h.powerLoss(h.rng)
 	})
 }
 

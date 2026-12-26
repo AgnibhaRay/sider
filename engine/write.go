@@ -283,7 +283,13 @@ func (db *DB) commit(group []*request) {
 	if err := db.write(); err != nil {
 		// Even requests that wrote nothing may have been answered from the
 		// effects of ones that failed.
-		fail(err)
+		for _, r := range group {
+			r.each(func(r *request) {
+				if r.err == nil || errors.Is(r.err, ErrNotInteger) || errors.Is(r.err, ErrOverflow) {
+					r.ok, r.n, r.err = false, 0, err
+				} // else it could not be evaluated, and was never part of the write
+			})
+		}
 	}
 	db.resetScratch()
 }
