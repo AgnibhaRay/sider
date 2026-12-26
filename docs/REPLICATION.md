@@ -55,6 +55,20 @@ And what to know:
 * The primary sends the log to each replica separately.
 * If the disk of a primary is so full that it cannot save its state when it starts, it can be read but not written until it is started again with room. `/ready` fails, and the log says why.
 
+## What it costs
+
+Little on the primary, as long as every server has a disk of its own. These are writes per second with `--sync always`, 128-byte values and everything on one laptop (Apple silicon, macOS):
+
+| Replicas | 50 clients | 1 client, pipeline of 50 | 1 client |
+|---|---|---|---|
+| None | 8,000 | 15,300 | 333 |
+| 1, using no disk time | 7,900 | 14,800 | 330 |
+| 2, using no disk time | 7,600 | 13,600 | 333 |
+| 1, on the disk of the primary | 4,200–6,100 | 7,900–9,300 | 170–230 |
+| 2, on the disk of the primary | 3,300 | 6,700–7,000 | 180–200 |
+
+"Using no disk time" is a replica with `--sync never`, to show what a replica costs when it does not compete for the disk. On a machine of its own a replica can run with `--sync always` and should cost the primary the same. Two servers on one disk are good for trying this out and for nothing else. When the writing stopped, the replicas were at most 750 writes behind, and they had everything within 7 ms. This has not been measured between real machines, where the network adds its share to `WAIT` but not to the writes.
+
 ## When the primary is lost
 
 1. **Make sure that it is really gone**, or that no client can reach it. If two servers accept writes, the writes of one of them will be lost (kept aside, but not merged).
