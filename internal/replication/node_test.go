@@ -59,28 +59,34 @@ type member struct {
 	conns    map[net.Conn]bool
 	serving  sync.WaitGroup
 	down     atomic.Bool
-	logs     *bytes.Buffer
-	saving   func(st *state) // called before the state is saved, if set
+	logs     *syncBuffer
+	wrap     func(disk vfs.FS) vfs.FS // to interfere with what is written, if set
 }
 
-type syncWriter struct {
+type syncBuffer struct {
 	mu sync.Mutex
-	w  io.Writer
+	b  bytes.Buffer
 }
 
-func (w *syncWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return w.w.Write(p)
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.b.String()
 }
 
 func newMember(t testing.TB, name string) *member {
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	must(t, err)
-	m := &member{t: t, name: name, disk: vfs.NewCrashFS(), listener: l, conns: map[net.Conn]bool{}, logs: new(bytes.Buffer)}
-	log := slog.New(slog.NewTextHandler(&syncWriter{w: m.logs}, nil))
+	m := &member{t: t, name: name, disk: vfs.NewCrashFS(), listener: l, conns: map[net.Conn]bool{}, logs: new(syncBuffer)}
+	log := slog.New(slog.NewTextHandler(m.logs, nil))
 	m.engine = engine.Options{Dir: "data", Logger: log, MemtableBytes: 4000}
-	m.opts = Options{Dir: "data", Name: name, Advertise: m.addr(), LogBytes: 1 << 20, Logger: log, pingEvery: 5 * time.Millisecond, patience: 5 * time.Second}
+	m.opts = Options{Dir: "data", Name: name, Advertise: m.addr(), LogBytes: 1 << 20, Logger: log, pingEvery: 5 * time.Millisecond, patience: 5 * time.Second, maxBackoff: 200 * time.Millisecond}
 	go m.accept()
 	t.Cleanup(func() {
 		l.Close()
@@ -151,6 +157,9 @@ func readCommand(r *bufio.Reader) ([]string, error) {
 func (m *member) start() error {
 	o := m.engine
 	o.FS = m.disk
+	if m.wrap != nil {
+		o.FS = m.wrap(m.disk)
+	}
 	if InUse(m.disk, o.Dir) {
 		o.KeepLogBytes = m.opts.LogBytes
 	}
@@ -158,10 +167,7 @@ func (m *member) start() error {
 	if err != nil {
 		return err
 	}
-	m.opts.DB, m.opts.FS = db, m.disk
-	if m.saving != nil {
-		m.opts.FS = hookFS{m.disk, m.saving}
-	}
+	m.opts.DB, m.opts.FS = db, o.FS
 	node, err := Open(m.opts)
 	if err != nil {
 		db.Close()
@@ -568,7 +574,8 @@ func TestStateFile(t *testing.T) {
 	must(t, disk.MkdirAll("d", 0o700))
 	st := &state{Version: 1, Node: "n", Primary: "p:1", History: history{{1, "a", 0}, {1, "b", 7}, {3, "c", 9}},
 		Replicas: []Replica{{Node: "r", Name: "é\n", LastSeen: time.Now().UTC().Round(0)}}}
-	must(t, st.save(disk, "d"))
+	_, err := st.save(disk, "d")
+	must(t, err)
 	got, err := loadState(disk, "d")
 	must(t, err)
 	if string(got.encode()) != string(st.encode()) {

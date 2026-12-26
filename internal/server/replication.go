@@ -62,6 +62,11 @@ func (c *conn) cmdReplicate(args [][]byte) {
 	if c.node() == nil {
 		return
 	}
+	if c.sub != nil {
+		// Messages may still be on their way, from another goroutine.
+		c.buf.fail("ERR a connection that has subscribed to something cannot become that of a replica")
+		return
+	}
 	c.replicate = make([]string, 0, len(args)-1)
 	for _, arg := range args[1:] {
 		c.replicate = append(c.replicate, string(arg))

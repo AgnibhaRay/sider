@@ -1,19 +1,14 @@
 package replication
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
-	"io"
 	"net"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/AgnibhaRay/sider/v2/internal/vfs"
 )
 
 // In these tests one of the two sides is played by the test, so that it can stop at
@@ -140,7 +135,7 @@ func TestLogIsKeptUntilCaughtUp(t *testing.T) {
 	for _, tc := range []struct{ epoch, seq, reply string }{{"-", "0", replyContinue}, {"unknown", "5", replySnapshot}} {
 		t.Run(tc.reply, func(t *testing.T) {
 			a := newMember(t, "a")
-			a.opts.LogBytes = 1
+			a.opts.LogBytes = 60_000 // so it must not hold more than 240,000
 			a.mustStart()
 			value := bytes.Repeat([]byte("v"), 1000)
 			write := func(n int) {
@@ -210,7 +205,7 @@ func TestLogIsKeptUntilCaughtUp(t *testing.T) {
 			}()
 			eventually(t, "the log is not kept any longer", func() bool {
 				write(1)
-				return a.db.Stats().WALBytes < 20_000
+				return a.db.Stats().WALBytes < 80_000
 			})
 		})
 	}
@@ -222,8 +217,8 @@ func TestPromotionDuringInstall(t *testing.T) {
 	a, b := newMember(t, "a").mustStart(), newMember(t, "b")
 	a.put("k", "a")
 	promoted := make(chan error, 1)
-	b.saving = func(st *state) {
-		if !st.Installing {
+	b.wrap = whenRenamed(stateName, func() {
+		if !stateOnDisk(t, b, stateTemp).Installing {
 			return
 		}
 		go func() { promoted <- b.node.Promote() }()
@@ -232,7 +227,7 @@ func TestPromotionDuringInstall(t *testing.T) {
 			stopping = b.node.follower == nil
 			b.node.mu.Unlock()
 		}
-	}
+	})
 	b.mustStart()
 	b.put("k", "its own, so that it needs a copy")
 	must(t, b.node.Follow(a.addr()))
@@ -250,34 +245,29 @@ func TestPromotionDuringInstall(t *testing.T) {
 	}
 	b.put("k", "b")
 	b.stop()
-	b.saving = nil
+	b.wrap = nil
 	b.mustStart()
 	if e, err := b.db.Get("k"); err != nil || string(e.Value) != "b" {
 		t.Errorf("after a restart it has %q, %v", e.Value, err)
 	}
 }
 
-// hookFS calls saving before the state of a node is replaced.
-type hookFS struct {
-	vfs.FS
-	saving func(st *state)
-}
-
-func (h hookFS) Rename(oldName, newName string) error {
-	if filepath.Base(newName) == stateName {
-		f, err := h.OpenFile(oldName, os.O_RDONLY, 0)
-		if err != nil {
-			return err
-		}
-		b, err := io.ReadAll(f)
-		if err = errors.Join(err, f.Close()); err != nil {
-			return err
-		}
-		st, err := decodeState(b)
-		if err != nil {
-			return err
-		}
-		h.saving(st)
+// playBriefly is a primary that accepts replicas and hangs up at once. It notes when.
+func playBriefly(dials chan<- time.Time) func(context.Context, string) (net.Conn, error) {
+	return func(context.Context, string) (net.Conn, error) {
+		ours, theirs := net.Pipe()
+		go func() {
+			defer ours.Close()
+			r := bufio.NewReader(ours)
+			if _, err := readCommand(r); err != nil {
+				return
+			}
+			w := newFrameWriter(ours, time.Second)
+			w.w.WriteString(replyContinue + "\r\n")
+			w.sendJSON(frameHistory, history{{1, "epoch", 0}})
+			newFrameReader(ours, r, time.Second, maxAckFrame).next() // it is following
+			dials <- time.Now()
+		}()
+		return theirs, nil
 	}
-	return h.FS.Rename(oldName, newName)
 }

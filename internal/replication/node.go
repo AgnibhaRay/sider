@@ -6,6 +6,7 @@
 package replication
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -44,6 +45,7 @@ type Options struct {
 
 	// For tests.
 	pingEvery, patience time.Duration
+	maxBackoff          time.Duration
 	dial                func(ctx context.Context, addr string) (net.Conn, error)
 }
 
@@ -87,6 +89,9 @@ func Open(opts Options) (*Node, error) {
 	if opts.patience <= 0 {
 		opts.patience = 30 * time.Second
 	}
+	if opts.maxBackoff <= 0 {
+		opts.maxBackoff = 10 * time.Second
+	}
 	n := &Node{opts: opts, db: opts.DB, fs: opts.FS, log: opts.Logger, sessions: make(map[string]*session)}
 	if opts.dial == nil {
 		n.opts.dial = n.dialPrimary
@@ -102,13 +107,18 @@ func Open(opts Options) (*Node, error) {
 // DefaultLogBytes is the default of Options.LogBytes.
 const DefaultLogBytes = 256 << 20
 
+// While a replica gets a copy, and until it has caught up after that, the log it needs
+// may be this many times as large as Options.LogBytes. There has to be some limit,
+// because the disk of the primary is worth more than one replica.
+const catchUpFactor = 4
+
 func (n *Node) start() error {
-	st, err := loadState(n.fs, n.opts.Dir)
+	saved, err := loadState(n.fs, n.opts.Dir)
 	if err != nil {
 		return err
 	}
 	n.removeLeftovers()
-	configured := n.opts.Primary
+	configured, st := n.opts.Primary, saved
 	if st == nil {
 		if configured == "" {
 			return nil
@@ -127,25 +137,35 @@ func (n *Node) start() error {
 	default:
 		if configured == "" && st.Primary != "" {
 			n.log.Warn("replication: this node was a replica and is now a primary, because it is no longer configured as a replica", "followed", st.Primary)
-			if err := n.promote(st); err != nil {
+			if err := n.promote(st, n.db.Stats().LastSequence); err != nil {
 				return err
 			}
+		} else if configured != "" && st.Primary == "" {
+			st.Own = true
 		}
 		st.Configured, st.Primary = configured, configured
 	}
-	if err := n.db.KeepLog(n.opts.LogBytes); err != nil {
-		n.log.Warn("replication: could not trim the log", "error", err)
-	}
+	n.keepLog()
 	if st.Primary == "" {
 		if st.Installing {
 			return errIncomplete(n.opts.Dir)
 		}
 		// After a crash the last writes can be missing, though a replica has them. What
 		// is written from now on must not be taken for the same.
-		st.History = st.History.begin(max(1, st.History.term()), n.db.Stats().LastSequence)
-		return n.save(st)
+		next := st.clone()
+		next.History = st.History.begin(max(1, st.History.term()), n.db.Stats().LastSequence)
+		err := n.save(next)
+		if err != nil && saved != nil && saved.Primary == "" {
+			// Better to be read than not to start at all, for example on a full disk.
+			n.db.SetReadOnly(fmt.Errorf("replication: %w; start it again once that works", err))
+			n.setState(saved)
+			return nil
+		}
+		return err
 	}
-	if err := n.save(st); err != nil {
+	if saved != nil && bytes.Equal(st.encode(), saved.encode()) {
+		n.setState(st)
+	} else if err := n.save(st); err != nil {
 		return err
 	}
 	if _, err := n.db.SetMode(st.mode()); err != nil {
@@ -155,39 +175,47 @@ func (n *Node) start() error {
 	return nil
 }
 
+func (n *Node) keepLog() {
+	if err := n.db.KeepLog(n.opts.LogBytes, catchUpFactor*n.opts.LogBytes); err != nil {
+		n.log.Warn("replication: could not trim the log", "error", err)
+	}
+}
+
 func errIncomplete(dir string) error {
 	return fmt.Errorf("this node was about to replace its data with that of the primary, so it cannot be one itself; "+
 		"to use whatever is there anyway, delete %s", filepath.Join(dir, stateName))
 }
 
-// mode is that of a replica. What it has is only of use if it came from the primary.
-func (s *state) mode() engine.Mode {
-	if len(s.History) == 0 {
-		return engine.LoadingReplica
-	}
-	return engine.Replica
-}
-
-// promote turns st into that of a primary.
-func (n *Node) promote(st *state) error {
+// promote turns st into that of a primary, in whose data last is the last write that
+// another node can have.
+func (n *Node) promote(st *state, last uint64) error {
 	if st.Installing {
 		return errIncomplete(n.opts.Dir)
 	}
-	st.Primary = ""
-	st.History = st.History.begin(st.highestTerm()+1, n.db.Stats().LastSequence)
+	st.Primary, st.Own, st.Complete = "", false, time.Time{}
+	st.History = st.History.begin(st.highestTerm()+1, last)
 	st.forget(st.Node)
 	return nil
 }
 
-// save makes st the state of the node.
+// save makes st the state of the node, or leaves everything as it was.
 func (n *Node) save(st *state) error {
-	if err := st.save(n.fs, n.opts.Dir); err != nil {
+	if replaced, err := st.save(n.fs, n.opts.Dir); err != nil {
+		if old := n.current(); replaced && old != nil {
+			old.save(n.fs, n.opts.Dir) // as well as it goes
+		} else if replaced {
+			n.fs.Remove(filepath.Join(n.opts.Dir, stateName))
+		}
 		return fmt.Errorf("save the state: %w", err)
 	}
+	n.setState(st)
+	return nil
+}
+
+func (n *Node) setState(st *state) {
 	n.mu.Lock()
 	n.state = st
 	n.mu.Unlock()
-	return nil
 }
 
 // update changes the state, creating one if necessary.
@@ -261,15 +289,20 @@ func (n *Node) Promote() error {
 		return ErrClosed
 	}
 	st := n.current()
-	if st == nil {
+	if st == nil || st.Primary == "" && st.highestTerm() == st.History.term() {
 		return nil
 	}
+	if err := n.db.Health(); err != nil {
+		return fmt.Errorf("replication: this node cannot be the primary, because it cannot write: %w", err)
+	}
 	if st.Primary == "" {
-		if st.highestTerm() == st.History.term() {
-			return nil
-		}
 		n.endSessions() // they have to learn of the new epoch before what is written in it
-		if err := n.update(n.promote); err != nil {
+		// This waits for writes that a replica may have though they are not finished here.
+		last, err := n.db.SetMode(engine.Primary)
+		if err == nil {
+			err = n.update(func(st *state) error { return n.promote(st, last) })
+		}
+		if err != nil {
 			return fmt.Errorf("replication: %w", err)
 		}
 		n.log.Warn("replication: promoted again, because there was a newer primary", "term", n.current().History.term())
@@ -277,9 +310,15 @@ func (n *Node) Promote() error {
 	}
 	followed := st.Primary
 	n.stopFollower()
-	err := n.update(n.promote) // before the first write
+	st = n.current()
+	// The state has to be saved before the first write.
+	err := n.update(func(st *state) error { return n.promote(st, n.db.Stats().LastSequence) })
 	if err == nil {
-		_, err = n.db.SetMode(engine.Primary)
+		if _, err = n.db.SetMode(engine.Primary); err != nil {
+			if undo := n.update(func(now *state) error { *now = *st; return nil }); undo != nil {
+				err = fmt.Errorf("%w; and this could not be undone, so it will be the primary after a restart: %w", err, undo)
+			}
+		}
 	}
 	if err != nil {
 		n.follow(followed)
@@ -290,7 +329,8 @@ func (n *Node) Promote() error {
 }
 
 // Follow makes the node a replica of the one at addr. If that does not have all that
-// is here, what is here is replaced and a copy is kept.
+// is here, what is here is replaced and a copy is kept. Until that is known, a former
+// primary cannot be read.
 func (n *Node) Follow(addr string) error {
 	n.changing.Lock()
 	defer n.changing.Unlock()
@@ -305,13 +345,19 @@ func (n *Node) Follow(addr string) error {
 		return nil
 	}
 	old := st.Primary
-	if _, err := n.db.SetMode(st.mode()); err != nil {
-		return fmt.Errorf("replication: %w", err)
+	if old == "" {
+		// No more writes. Those that are not at the new primary are not to be seen.
+		if _, err := n.db.SetMode(engine.LoadingReplica); err != nil {
+			return fmt.Errorf("replication: %w", err)
+		}
+		n.endSessions()
+	} else {
+		n.stopFollower() // which may be busy with a new copy until now
 	}
-	n.stopFollower()
-	n.endSessions()
 	err := n.update(func(st *state) error {
-		st.Primary = addr
+		if st.Primary = addr; old == "" {
+			st.Own, st.Complete = true, time.Now().UTC()
+		}
 		return nil
 	})
 	if err != nil {
@@ -411,7 +457,7 @@ func (n *Node) Status() Status {
 		if n.follower != nil {
 			p = n.follower.status(last)
 		}
-		p.Loaded = len(n.state.History) > 0
+		p.Loaded = n.state.mode() == engine.Replica
 		s.Primary = &p
 	}
 	for _, r := range n.state.Replicas {

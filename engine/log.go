@@ -33,8 +33,8 @@ type LogReader struct {
 
 // ReadLog returns a reader of everything written after sequence after, at which a
 // write must have ended. It returns ErrLogGone if there is no such place in what is
-// left of the log and on disk. While it is open the log is kept from where it reads;
-// see Release.
+// left of the log and on disk. While it is open the log is kept from where it reads,
+// up to the limit given to KeepLog; see also Release.
 func (db *DB) ReadLog(after uint64) (*LogReader, error) {
 	r, err := db.holdLog()
 	if err != nil {
@@ -47,7 +47,8 @@ func (db *DB) ReadLog(after uint64) (*LogReader, error) {
 	return r, nil
 }
 
-// Snapshot is Checkpoint that also returns a reader of everything after it.
+// Snapshot is Checkpoint that also returns a reader of everything after it. The copy
+// is read once to check it, because it may be going to replace a good one.
 func (db *DB) Snapshot(ctx context.Context, dir string) (*LogReader, error) {
 	r, err := db.holdLog()
 	if err != nil {
@@ -56,6 +57,9 @@ func (db *DB) Snapshot(ctx context.Context, dir string) (*LogReader, error) {
 	seq, err := db.checkpoint(ctx, dir)
 	if err == nil {
 		err = r.seek(seq)
+	}
+	if err == nil {
+		err = db.checkTables(ctx, dir)
 	}
 	if err != nil {
 		r.Close()
@@ -142,14 +146,13 @@ func (r *LogReader) limit() (offset int64, final bool, advanced <-chan struct{},
 func (r *LogReader) seek(after uint64) error {
 	r.db.mu.Lock()
 	start := r.db.segment
-	for i := len(r.db.oldSegments) - 1; start.after > after; i-- {
-		if i < 0 || r.db.oldSegments[i].unreadable {
-			r.db.mu.Unlock()
-			return ErrLogGone
-		}
+	for i := len(r.db.oldSegments) - 1; start.after > after && i >= 0 && !start.unreadable; i-- {
 		start = r.db.oldSegments[i]
 	}
 	r.db.mu.Unlock()
+	if start.after > after || start.unreadable {
+		return ErrLogGone
+	}
 
 	if err := r.open(start.num); err != nil {
 		return err
@@ -207,7 +210,11 @@ func (r *LogReader) Next(ctx context.Context) ([]byte, error) {
 			return nil, err
 		}
 		if r.pos.offset < limit {
-			return r.read(limit)
+			records, err := r.read(limit)
+			if err != nil {
+				r.giveUp()
+			}
+			return records, err
 		}
 		if final {
 			if err := r.open(r.pos.segment + 1); err != nil {
@@ -221,6 +228,21 @@ func (r *LogReader) Next(ctx context.Context) ([]byte, error) {
 			return nil, ctx.Err()
 		case <-r.db.closing:
 			return nil, ErrClosed
+		}
+	}
+}
+
+// giveUp notes that the segment at pos cannot be read. Otherwise ReadLog would find
+// the same place again, and end in the same error, for as long as it is kept.
+func (r *LogReader) giveUp() {
+	r.db.mu.Lock()
+	defer r.db.mu.Unlock()
+	if r.db.segment.num == r.pos.segment {
+		r.db.segment.unreadable = true
+	}
+	for i := range r.db.oldSegments {
+		if s := &r.db.oldSegments[i]; s.num == r.pos.segment {
+			s.unreadable = true
 		}
 	}
 }

@@ -372,3 +372,42 @@ func TestReplicationOverTLS(t *testing.T) {
 		t.Fatalf("Wait = %d", n)
 	}
 }
+
+// Clients that take up all the time for the shutdown do not cost the replicas theirs.
+func TestStopWithStuckClient(t *testing.T) {
+	a := startMember(t, "a", "", Config{})
+	b := startMember(t, "b", a.tcp, Config{})
+	eventually(t, "b follows", b.following)
+	c := a.dial(t)
+	if got := c.do("SET", "k", strings.Repeat("v", 1<<20)); got != "+OK" {
+		t.Fatal(got)
+	}
+	c.write(strings.Repeat(encode("GET", "k"), 100)) // and reads none of it
+	time.Sleep(100 * time.Millisecond)
+	if err := a.db.Put("last", nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := a.Shutdown(ctx); err != context.DeadlineExceeded {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if s := a.node.Status().Replicas[0]; s.State != replication.StateOffline || s.Behind != 0 {
+		t.Errorf("after the shutdown: %+v", s)
+	}
+}
+
+// Another goroutine writes to a connection that has subscribed.
+func TestSubscriberCannotReplicate(t *testing.T) {
+	a := startMember(t, "a", "", Config{})
+	c := a.dial(t)
+	c.write(encode("SUBSCRIBE", "ch") + encode("UNSUBSCRIBE", "ch") + encode("REPLICATE", "1", "n", "x", "", "0", "-", "0"))
+	c.reply()
+	c.reply()
+	if got := c.reply(); !strings.Contains(got, "subscribed") {
+		t.Errorf("REPLICATE: %s", got)
+	}
+	if st := a.node.Status(); st.Node != "" {
+		t.Errorf("it is part of a group: %+v", st)
+	}
+}

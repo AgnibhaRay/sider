@@ -39,10 +39,11 @@ The connection between the servers carries the token and all data. Use a private
 
 * **Replication is asynchronous.** The primary confirms a write once it is on its own disk, and then sends it. If the primary is lost, so is what no replica had yet: normally the last few milliseconds. `WAIT 1 1000` after a write waits up to a second until one replica has confirmed everything written so far, and returns how many have. Check that number. A replica confirms what is on its own disk, if it runs with `--sync always`.
 * **A replica never has a write that the primary could still lose.** Only what is on the primary's disk is sent. With `--sync interval` that means replicas follow at that interval; with `--sync never` there is no such promise.
-* **A replica is always a state that the primary was in**, a moment ago. Writes arrive in order, and an `MSET` or a multi-key `DEL` arrives whole. While a new copy replaces old data, readers see all of the old or all of the new.
+* **A replica is always a state that its primary was in**, a moment ago. Writes arrive in order, and an `MSET` or a multi-key `DEL` arrives whole. While a new copy replaces old data, readers see all of the old or all of the new. A former primary may have writes that nobody else got, so it answers `-LOADING` until it has reached the new one.
 * **Data is not mixed.** Each run of a primary has an identity, which is recorded with the position. A replica continues from the log only if everything it has is part of the primary's history. Otherwise it gets a new copy.
 * **Nothing is thrown away without a trace.** If a server that is to follow another has writes which that one lacks, a copy of its data is kept in `<data-dir>/replaced-<time>` before it is replaced, with a line in the log. It is an ordinary database: start a server on a copy of it to see what was in there, and delete it when you are done. Sider never deletes it.
-* **Being away is cheap.** The primary keeps up to `--replica-log-bytes` (256 MiB) of its log for replicas that are away. One that returns within that continues where it was; one that missed more gets a new copy. A replica that is too slow to keep up is not allowed to hold up the primary either.
+* **Being away is cheap.** The primary keeps up to `--replica-log-bytes` (256 MiB) of its log for replicas that are away. One that returns within that continues where it was; one that missed more gets a new copy. While a copy is on its way, and until the replica has caught up after it, the log may take four times as much. A replica that is too slow even for that is given up, so that it does not fill the disk of the primary: it starts over, and says so in its status. Raise `--replica-log-bytes` on the primary if that happens, for example with a lot of data, many writes and a slow connection.
+* **Damage does not spread.** The primary reads a copy and checks all of it before it sends it. If a block is damaged, both sides report it, and the replica keeps what it has.
 
 And what to know:
 
@@ -52,6 +53,7 @@ And what to know:
 * **Pub/sub is not replicated.** A message reaches the subscribers of the server it was published on.
 * A replica takes about as much disk and memory as the primary. A new copy needs space for both the old and the new data.
 * The primary sends the log to each replica separately.
+* If the disk of a primary is so full that it cannot save its state when it starts, it can be read but not written until it is started again with room. `/ready` fails, and the log says why.
 
 ## When the primary is lost
 
@@ -64,7 +66,7 @@ And what to know:
 
 When the old primary comes back, start it with `--replica-of db2:4000`. If it had writes that nobody else got, they end up in `replaced-<time>`.
 
-For a planned switch, stop the primary first, with SIGTERM. It waits up to five seconds for the connected replicas to receive everything, so nothing is lost. Then continue with step 2.
+For a planned switch, stop the primary first, with SIGTERM. Once its clients are gone it waits up to five seconds for the connected replicas to receive everything. Nothing is lost then, unless its log has the line `stopping before all replicas have everything`. Then continue with step 2.
 
 ### The flag and the command
 
@@ -95,9 +97,9 @@ The metrics exist once a server is part of a group.
 
 A replica is not a backup: `CLEAR ""` reaches it within milliseconds. [Backups](../README.md#backup-and-restore) can be made on a replica, to take the work off the primary.
 
-A backup is not part of any group. To start over from one, restore it on the primary and let the replicas get new copies. A replica cannot be started from a backup of the primary to save the first copy: nothing in it says where in the primary's history it belongs.
+A backup is not part of any group. To start over from one, restore it on the primary and let the replicas get new copies. If there has been a promotion before, the replicas refuse the primary at first, because it seems to be an old one: send it `REPLICAOF NO ONE`. A replica cannot be started from a backup of the primary to save the first copy: nothing in it says where in the primary's history it belongs.
 
-Do not copy a data directory together with the file `REPLICATION` to a second server. Two servers would have the same identity, and the primary refuses the second. Delete the file in the copy.
+Do not copy a data directory together with the file `REPLICATION` to a second server. Two servers would have the same identity, and the primary refuses the second while the first is connected. Delete the file in the copy.
 
 Do not open the data directory of a group with anything but the server: not with a program that embeds the engine, nor with a version of Sider from before replication. The server refuses to start on it with `--replication=false`. To take a server out of its group for good, stop it and delete `REPLICATION`.
 
@@ -107,8 +109,8 @@ Do not open the data directory of a group with anything but the server: not with
 
 A replica connects to the client port, authenticates like a client, and sends `REPLICATE` with its identity and position: the epoch that its last write was made in, and the sequence of that write. The primary compares this with its history, a list of epochs and the sequence at which each began. It begins a new epoch each time it starts and each time a server is promoted, because after a crash the last writes can be missing although a replica has them.
 
-If the replica's position is part of the history and the log still goes back that far, the answer is `+CONTINUE`. Otherwise it is `+SNAPSHOT`, and a checkpoint is sent, file by file. The replica checks it, puts it in place of its own tables in one step, and only then records the new history. If that is interrupted, it has no position and asks for another copy.
+If the replica's position is part of the history and the log still goes back that far, the answer is `+CONTINUE`. Otherwise it is `+SNAPSHOT`, and a checkpoint is sent, file by file. The replica puts it in place of its own tables in one step, and only then records the new history. If that is interrupted, it has no position and asks for another copy.
 
-After that come the records of the log, exactly as the primary wrote them, as soon as they are on its disk. The replica checks them, writes them to its own log, syncs it according to its own `--sync`, applies them and confirms the last sequence. Every second both sides say that they are still there. After 30 seconds of silence the connection counts as broken and the replica connects again, for as long as it takes.
+After that come the records of the log, exactly as the primary wrote them, as soon as they are on its disk. The replica checks them, writes them to its own log, syncs it according to its own `--sync`, applies them and confirms the last sequence. Every second both sides say that they are still there. After 30 seconds of silence the connection counts as broken and the replica connects again, for as long as it takes. It waits longer each time it fails, up to about ten seconds, or a minute if it is the copy that fails. While its own disk refuses writes it does not try.
 
 `internal/replication` is tested with three servers on simulated disks that crash, lose power and connections, and replace each other at random, while every state of every server is compared with what the primary had at that point.

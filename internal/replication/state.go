@@ -15,6 +15,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/AgnibhaRay/sider/v2/engine"
 	"github.com/AgnibhaRay/sider/v2/internal/vfs"
 )
 
@@ -40,6 +41,11 @@ type state struct {
 	Primary    string `json:"primary,omitempty"` // address of the node to follow; empty for a primary
 	// Installing is set while the data is being replaced. It could be anything then.
 	Installing bool `json:"installing,omitempty"`
+	// Own is set when a primary becomes a replica, until it turns out whether the new
+	// primary has everything that was written here.
+	Own bool `json:"own_writes,omitempty"`
+	// Complete is when a replica last had everything, give or take a minute.
+	Complete time.Time `json:"complete,omitzero"`
 	// Term is the highest that a primary of this node had, even if nothing was ever
 	// received from it.
 	Term     uint64    `json:"term,omitempty"`
@@ -122,6 +128,14 @@ func (h history) valid() bool {
 		}
 	}
 	return true
+}
+
+// mode is that of a replica. What it has is only shown if a primary had it.
+func (s *state) mode() engine.Mode {
+	if len(s.History) == 0 || s.Own {
+		return engine.LoadingReplica
+	}
+	return engine.Replica
 }
 
 // highestTerm is the highest that this node knows of.
@@ -218,23 +232,25 @@ func loadState(fsys vfs.FS, dir string) (*state, error) {
 	return s, nil
 }
 
-// save replaces the file atomically.
-func (s *state) save(fsys vfs.FS, dir string) error {
+// save replaces the file atomically. If it fails, replaced says whether the file may be
+// the new one all the same.
+func (s *state) save(fsys vfs.FS, dir string) (replaced bool, err error) {
 	temp := filepath.Join(dir, stateTemp)
 	f, err := fsys.OpenFile(temp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
-		return err
+		return false, err
 	}
 	_, err = f.Write(s.encode())
 	if err == nil {
 		err = f.Sync()
 	}
-	if err = errors.Join(err, f.Close()); err == nil {
-		err = fsys.Rename(temp, filepath.Join(dir, stateName))
-	}
-	if err != nil {
+	if err = errors.Join(err, f.Close()); err != nil {
 		fsys.Remove(temp)
-		return err
+		return false, err
 	}
-	return fsys.SyncDir(dir)
+	if err := fsys.Rename(temp, filepath.Join(dir, stateName)); err != nil {
+		fsys.Remove(temp)
+		return true, err
+	}
+	return true, fsys.SyncDir(dir)
 }

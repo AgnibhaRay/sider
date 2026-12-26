@@ -65,6 +65,7 @@ type DB struct {
 	segment         segment   // the active one; its size is in wal
 	oldSegments     []segment // on disk besides the active one, ascending
 	keepLog         int64     // bytes of oldSegments to keep though they are not needed
+	holdLimit       int64     // the same for those that a LogReader needs; 0 for all of them
 	readers         map[*LogReader]struct{}
 	installs        uint64   // calls of Install that replaced everything
 	garbage         []uint64 // tables whose files can be deleted
@@ -521,6 +522,23 @@ func (db *DB) Health() error {
 	defer db.mu.Unlock()
 	if db.flushErr != nil && len(st.imm) >= maxImmutables {
 		return fmt.Errorf("%w: %w", ErrStorage, db.flushErr)
+	}
+	return nil
+}
+
+// SetReadOnly refuses all writes from now on, until the database is opened again, and
+// has Health report the cause. It is what happens by itself after a sync has failed.
+func (db *DB) SetReadOnly(cause error) { db.fail(cause) }
+
+// Sync makes everything written so far durable, in every sync mode.
+func (db *DB) Sync() error {
+	if err := db.enter(); err != nil {
+		return err
+	}
+	defer db.active.Done()
+	if err := db.wal.sync(); err != nil {
+		db.fail(err)
+		return fmt.Errorf("%w: %w", ErrStorage, err)
 	}
 	return nil
 }

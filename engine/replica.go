@@ -46,14 +46,15 @@ func (db *DB) setMode(m Mode) {
 	db.state.Store(&next)
 }
 
-// KeepLog changes Options.KeepLogBytes.
-func (db *DB) KeepLog(bytes int64) error {
+// KeepLog changes Options.KeepLogBytes to bytes, and limits what is kept because a
+// LogReader needs it to held, or not at all if that is 0.
+func (db *DB) KeepLog(bytes, held int64) error {
 	if err := db.enter(); err != nil {
 		return err
 	}
 	defer db.active.Done()
 	db.mu.Lock()
-	db.keepLog = bytes
+	db.keepLog, db.holdLimit = bytes, held
 	db.mu.Unlock()
 	return db.removeSegments()
 }

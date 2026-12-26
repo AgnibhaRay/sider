@@ -63,6 +63,7 @@ type session struct {
 	cancel context.CancelFunc
 
 	acked atomic.Uint64
+	heard atomic.Int64 // when it last confirmed something; Unix nanoseconds
 	// The replica has to confirm this sequence before it is more than a copy in the
 	// making.
 	base     atomic.Uint64
@@ -75,6 +76,11 @@ func (s *session) state() string {
 		return StateCopying
 	}
 	return StateFollowing
+}
+
+// alive reports whether the replica has been heard of just now.
+func (s *session) alive() bool {
+	return s.ctx.Err() == nil && time.Since(time.Unix(0, s.heard.Load())) < 5*s.n.opts.pingEvery
 }
 
 // Serve sends the log to a replica that has sent REPLICATE with the given
@@ -132,6 +138,13 @@ func (n *Node) admit(nc net.Conn, args []string) (*session, error) {
 			return errors.New("the replica has the identity of this node, probably because its data directory is a copy; " +
 				"delete the file " + stateName + " there")
 		}
+		n.mu.Lock()
+		twin := n.sessions[h.node]
+		n.mu.Unlock()
+		if twin != nil && twin.hello.addr != h.addr && twin.alive() {
+			return fmt.Errorf("a replica with the same identity is connected from %s, probably because one's data directory is a copy of the other's; "+
+				"delete the file %s in one of them", twin.hello.addr, stateName)
+		}
 		if len(st.History) == 0 {
 			st.History = st.History.begin(1, 0)
 		}
@@ -143,24 +156,28 @@ func (n *Node) admit(nc net.Conn, args []string) (*session, error) {
 		st.remember(Replica{Node: h.node, Name: h.name, Addr: h.addr, FirstSeen: now, LastSeen: now, Sequence: h.seq})
 		return nil
 	})
-	if older := new(olderError); errors.As(err, &older) && older.theirs > n.current().highestTerm() {
+	if older := new(olderError); errors.As(err, &older) {
 		// So that promoting this node again makes it the newest.
-		saveErr := n.update(func(st *state) error {
-			st.Term = older.theirs
-			return nil
-		})
-		if saveErr != nil {
-			return nil, saveErr
+		if st := n.current(); st == nil || st.highestTerm() < older.theirs {
+			saveErr := n.update(func(st *state) error {
+				if len(st.History) == 0 {
+					st.History = st.History.begin(1, 0)
+				}
+				st.Term = older.theirs
+				return nil
+			})
+			if saveErr != nil {
+				return nil, saveErr
+			}
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
-	if err := n.db.KeepLog(n.opts.LogBytes); err != nil {
-		n.log.Warn("replication: could not trim the log", "error", err)
-	}
+	n.keepLog()
 	s := &session{n: n, hello: h, nc: nc, w: newFrameWriter(nc, n.opts.patience), members: -1}
 	s.base.Store(1) // not yet known
+	s.heard.Store(now.UnixNano())
 	s.ctx, s.cancel = context.WithCancel(n.ctx)
 	n.mu.Lock()
 	if old := n.sessions[h.node]; old != nil {
@@ -235,6 +252,7 @@ func (s *session) readAcks(first io.Reader) error {
 		if err != nil {
 			return err
 		}
+		s.heard.Store(time.Now().UnixNano())
 		if s.acked.Swap(seq) != seq {
 			s.n.mu.Lock()
 			s.n.wakeLocked()
@@ -312,7 +330,10 @@ func (s *session) sendLog(log *engine.LogReader) error {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 		case err != nil:
-			s.w.send(frameError, []byte("the primary cannot read its log: "+err.Error()))
+			if errors.Is(err, engine.ErrLogGone) {
+				err = fmt.Errorf("this replica cannot keep up, or --replica-log-bytes of the primary is too small: %w", err)
+			}
+			s.w.send(frameError, []byte("the primary cannot send its log: "+err.Error()))
 			return err
 		default:
 			if err := s.w.send(frameLog, records); err != nil {
@@ -381,6 +402,9 @@ func (s *session) sendSnapshot() (*engine.LogReader, error) {
 		}
 	}
 	if got.err != nil {
+		if s.ctx.Err() == nil {
+			n.log.Error("replication: cannot make a copy for a replica", "replica", s.hello.name, "error", got.err)
+		}
 		s.w.send(frameError, []byte("the primary cannot make a copy: "+got.err.Error()))
 		return nil, got.err
 	}
@@ -470,11 +494,14 @@ func (n *Node) Wait(ctx context.Context, seq uint64, want int) int {
 	}
 }
 
-// Drain waits for the connected replicas to receive everything, but not for long,
-// and disconnects them. A planned switch to one of them then loses nothing.
-func (n *Node) Drain(ctx context.Context) {
-	ctx, cancel := context.WithTimeout(ctx, maxDrain)
+// Drain waits for the connected replicas to receive everything, but no longer than
+// maxDrain, and disconnects them. A planned switch to one of them then loses nothing.
+func (n *Node) Drain() {
+	ctx, cancel := context.WithTimeout(context.Background(), maxDrain)
 	defer cancel()
+	if err := n.db.Sync(); err != nil { // nothing is sent before
+		n.log.Warn("replication: could not sync the log before stopping", "error", err)
+	}
 	last := n.db.Stats().LastSequence
 	n.mu.Lock()
 	following := 0

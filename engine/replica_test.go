@@ -103,7 +103,7 @@ func TestReadLogFromAnywhere(t *testing.T) {
 	}
 	db = reopen(t, db)
 	check(db)
-	must(t, db.KeepLog(0))
+	must(t, db.KeepLog(0, 0))
 	if n := len(glob(t, db.opts.Dir, "sider.wal.*")); n != 1 {
 		t.Fatalf("%d segments are left", n)
 	}
@@ -112,7 +112,8 @@ func TestReadLogFromAnywhere(t *testing.T) {
 	mustRead(t, db, lastSeq(db))
 }
 
-// The size of what is kept is limited, except for a reader that needs it.
+// The size of what is kept is limited. For a reader that needs it there is another
+// limit, or none.
 func TestKeptLogIsLimited(t *testing.T) {
 	db := mustOpen(t, Options{Dir: t.TempDir(), MemtableBytes: 4000, KeepLogBytes: 20000})
 	fill := func(n int) {
@@ -149,6 +150,106 @@ func TestKeptLogIsLimited(t *testing.T) {
 			wantErr(t, err, ErrLogGone)
 			break
 		}
+	}
+
+	must(t, db.KeepLog(20000, 60000))
+	slow = mustRead(t, db, lastSeq(db))
+	fill(80)
+	if n := db.Stats().WALBytes; n < 40000 {
+		t.Fatalf("only %d bytes of log were kept for a reader within its limit", n)
+	}
+	fill(200)
+	if n := db.Stats().WALBytes; n < 40000 || n > 66000 {
+		t.Fatalf("%d bytes of log were kept for a reader that is too slow", n)
+	}
+	for {
+		if _, err := slow.Next(noWait()); err != nil {
+			wantErr(t, err, ErrLogGone)
+			break
+		}
+	}
+}
+
+// Damage in the log is found once. After that the place counts as gone, so that
+// whoever needs it can start over from a copy.
+func TestReadDamagedLog(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		disk := vfs.NewCrashFS()
+		db := mustOpen(t, Options{Dir: "data", WALPath: "data/wal", FS: disk, KeepLogBytes: 1 << 20, Logger: quiet})
+		mustPut(t, db, "k", "0")
+		must(t, db.Flush(bg))
+		for i := range 20 {
+			mustPut(t, db, "k", strings.Repeat("v", 100+i))
+		}
+		f, err := disk.OpenFile(segmentName("data/wal", db.wal.num), os.O_RDWR, 0)
+		must(t, err)
+		_, err = f.WriteAt([]byte("damage"), 1000)
+		must(t, errors.Join(err, f.Close()))
+		if !active {
+			must(t, db.Flush(bg))
+		}
+		mustPut(t, db, "k", "last")
+		var failed error
+		for r := mustRead(t, db, 1); failed == nil; {
+			_, failed = r.Next(noWait())
+		}
+		wantErr(t, failed, ErrCorrupt)
+		_, err = db.ReadLog(1)
+		wantErr(t, err, ErrLogGone)
+		r, err := db.Snapshot(bg, "data/copy")
+		must(t, err)
+		if r.Sequence() != 22 {
+			t.Errorf("the copy ends at %d", r.Sequence())
+		}
+		mustPut(t, db, "k", "after")
+		if _, err := r.Next(noWait()); err != nil {
+			t.Errorf("after the copy: %v", err)
+		}
+	}
+}
+
+// A copy that is damaged is not handed out.
+func TestSnapshotIsChecked(t *testing.T) {
+	disk := vfs.NewCrashFS()
+	db := mustOpen(t, Options{Dir: "data", WALPath: "wal", FS: disk, Logger: quiet})
+	for i := range 200 {
+		mustPut(t, db, fmt.Sprintf("k%03d", i), strings.Repeat("v", 500))
+	}
+	must(t, db.Compact(bg))
+	r, err := db.Snapshot(bg, "good")
+	must(t, err)
+	r.Close()
+	f, err := disk.OpenFile(tableName("data", db.manifest.tables[0].num), os.O_RDWR, 0)
+	must(t, err)
+	_, err = f.WriteAt([]byte("damage"), 50_000)
+	must(t, errors.Join(err, f.Close()))
+	_, err = db.Snapshot(bg, "bad")
+	wantErr(t, err, ErrCorrupt)
+	if n := len(db.readers); n != 0 {
+		t.Errorf("%d readers are left", n)
+	}
+}
+
+// Sync is for all modes, and SetReadOnly for good.
+func TestSyncAndSetReadOnly(t *testing.T) {
+	for _, mode := range []SyncMode{SyncAlways, SyncInterval, SyncNever} {
+		disk := vfs.NewCrashFS()
+		opts := Options{Dir: "data", WALPath: "wal", FS: disk, Sync: mode, SyncInterval: time.Hour, Logger: quiet}
+		db := mustOpen(t, opts)
+		r := mustRead(t, db, 0)
+		mustPut(t, db, "k", "v")
+		must(t, db.Sync())
+		if _, err := r.Next(noWait()); err != nil {
+			t.Errorf("mode %d: a reader does not see what was synced: %v", mode, err)
+		}
+		opts.FS = disk.CrashStrict()
+		wantGet(t, mustOpen(t, opts), "k", "v")
+		cause := errors.New("because")
+		db.SetReadOnly(cause)
+		err := db.Put("k", nil, 0)
+		wantErr(t, err, ErrReadOnly)
+		wantErr(t, db.Health(), cause)
+		wantGet(t, db, "k", "v")
 	}
 }
 

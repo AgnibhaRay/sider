@@ -300,7 +300,14 @@ func (db *DB) removeSegments() error {
 	kept := int64(0)
 	for ; n > 0; n-- {
 		s := db.oldSegments[n-1]
-		if kept += s.size; s.unreadable || s.num < held && kept > db.keepLog {
+		limit := db.keepLog
+		if s.num >= held {
+			limit = max(limit, db.holdLimit)
+			if db.holdLimit <= 0 {
+				limit = math.MaxInt64
+			}
+		}
+		if kept += s.size; s.unreadable || kept > limit {
 			break
 		}
 	}

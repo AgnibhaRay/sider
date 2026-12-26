@@ -238,8 +238,8 @@ func (s *Server) acceptTCP(l net.Listener) error {
 }
 
 // Shutdown stops accepting, lets running commands finish until ctx is done, then
-// cuts the remaining connections. It returns ctx.Err() if it had to. Otherwise the
-// connected replicas get what they still lack.
+// cuts the remaining connections. It returns ctx.Err() if it had to. After that the
+// connected replicas get what they still lack, which can take a few seconds more.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.mu.Lock()
 	s.closing = true
@@ -277,10 +277,10 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		case <-done:
 		case <-time.After(2 * time.Second):
 		}
-		return ctx.Err()
+		webErr = ctx.Err()
 	}
 	if s.cfg.Replication != nil {
-		s.cfg.Replication.Drain(ctx)
+		s.cfg.Replication.Drain() // however long the clients took
 	}
 	return webErr
 }

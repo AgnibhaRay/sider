@@ -24,7 +24,9 @@ import (
 const (
 	dialTimeout = 10 * time.Second
 	minBackoff  = 100 * time.Millisecond
-	maxBackoff  = 10 * time.Second
+	// A copy is a lot of work for both sides. If it fails again and again, the wait
+	// gets longer than Options.maxBackoff, up to this many times.
+	copyBackoff = 6
 	// A copy is synced in pieces of this size, so that no sync takes so long that
 	// the primary gives up.
 	syncEvery = 64 << 20
@@ -40,6 +42,10 @@ type follower struct {
 	confirmed atomic.Uint64 // what the primary may count on
 	kick      chan struct{} // confirmed has changed
 
+	// Of the goroutine that runs.
+	since    time.Time // following
+	recorded time.Time // the last complete that was saved
+
 	mu sync.Mutex
 	st PrimaryStatus
 	// The primary was at the sequence mark at the time marked. Once that is here too,
@@ -53,8 +59,12 @@ func (n *Node) follow(addr string) {
 	ctx, cancel := context.WithCancel(n.ctx)
 	f := &follower{
 		n: n, addr: addr, cancel: cancel, done: make(chan struct{}), kick: make(chan struct{}, 1),
-		st: PrimaryStatus{Addr: addr, State: StateConnecting}, complete: time.Now(),
+		st: PrimaryStatus{Addr: addr, State: StateConnecting}, complete: n.current().Complete,
 	}
+	if f.complete.IsZero() {
+		f.complete = time.Now()
+	}
+	f.recorded = f.complete
 	n.mu.Lock()
 	n.follower = f
 	n.mu.Unlock()
@@ -109,21 +119,42 @@ func (f *follower) compare() {
 	}
 }
 
+// record saves when the database was last complete, so that a restart does not make it
+// look newer than it is.
+func (f *follower) record() {
+	f.mu.Lock()
+	complete := f.complete
+	f.mu.Unlock()
+	if !complete.After(f.recorded) {
+		return
+	}
+	f.recorded = complete
+	err := f.n.update(func(st *state) error {
+		st.Complete = complete.UTC()
+		return nil
+	})
+	if err != nil {
+		f.n.log.Warn("replication: could not record the state of this replica", "error", err)
+	}
+}
+
 func (f *follower) run(ctx context.Context) {
 	defer close(f.done)
 	defer f.cancel()
 	backoff, reported := minBackoff, ""
 	for {
 		err := f.connect(ctx)
+		f.record()
 		if ctx.Err() != nil {
 			return
 		}
-		followed := false
+		was := ""
 		f.set(func(st *PrimaryStatus) {
-			followed = st.State == StateFollowing
+			was = st.State
 			st.State, st.Error = StateConnecting, err.Error()
 		})
-		if followed {
+		// If it ends as soon as it has begun, it is not worth much that it began.
+		if was == StateFollowing && time.Since(f.since) > 10*backoff {
 			backoff, reported = minBackoff, ""
 		}
 		if text := err.Error(); text != reported { // not again for every attempt
@@ -135,7 +166,11 @@ func (f *follower) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
-		backoff = min(2*backoff, maxBackoff)
+		longest := f.n.opts.maxBackoff
+		if was == StateCopying {
+			longest *= copyBackoff
+		}
+		backoff = min(2*backoff, longest)
 	}
 }
 
@@ -151,6 +186,9 @@ func (n *Node) dialPrimary(ctx context.Context, addr string) (net.Conn, error) {
 // connect follows the primary until something goes wrong.
 func (f *follower) connect(ctx context.Context) error {
 	n := f.n
+	if err := n.db.Health(); err != nil {
+		return fmt.Errorf("cannot write what the primary would send: %w", err)
+	}
 	nc, err := n.opts.dial(ctx, f.addr)
 	if err != nil {
 		return err
@@ -207,9 +245,9 @@ func (f *follower) connect(ctx context.Context) error {
 	}()
 
 	if reply == replyContinue {
-		if !slices.Equal(st.History, theirs) || st.Installing {
+		if !slices.Equal(st.History, theirs) || st.Installing || st.Own {
 			err := n.update(func(st *state) error {
-				st.Installing, st.History = false, theirs
+				st.Installing, st.Own, st.History = false, false, theirs
 				return nil
 			})
 			if err != nil {
@@ -226,6 +264,7 @@ func (f *follower) connect(ctx context.Context) error {
 		}
 	}
 	f.confirm()
+	f.since = time.Now()
 	f.set(func(st *PrimaryStatus) { st.State, st.Error = StateFollowing, "" })
 	n.log.Info("replication: following", "primary", f.addr, "sequence", n.db.Stats().LastSequence, "copied", reply == replySnapshot)
 
@@ -324,6 +363,9 @@ func (f *follower) handle(kind byte, payload []byte) error {
 			return err
 		}
 		f.heard(last)
+		if time.Since(f.recorded) > recordEvery {
+			f.record()
+		}
 	case frameMembers:
 		var m members
 		if err := json.Unmarshal(payload, &m); err != nil {
@@ -433,6 +475,7 @@ func (f *follower) install(ctx context.Context, dir string, seq uint64, theirs h
 		// It is not that this replica is behind. It has something the primary does not.
 		kept := filepath.Join(n.opts.Dir, replacedPrefix+time.Now().UTC().Format("20060102-150405.000"))
 		if err := n.db.Checkpoint(ctx, kept); err != nil {
+			n.removeDir(kept) // it has nothing in it that would not be here
 			return fmt.Errorf("keep a copy of what is to be replaced: %w", err)
 		}
 		n.log.Warn("replication: this database has writes that its primary does not have. It is replaced; a copy of it is kept, which you can delete or start a server on",
@@ -456,7 +499,7 @@ func (f *follower) install(ctx context.Context, dir string, seq uint64, theirs h
 		return err
 	}
 	err = n.update(func(st *state) error {
-		st.Installing, st.History = false, theirs
+		st.Installing, st.Own, st.History = false, false, theirs
 		return nil
 	})
 	if err != nil {

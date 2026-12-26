@@ -80,3 +80,39 @@ func (db *DB) checkpoint(ctx context.Context, dir string) (seq uint64, err error
 	_, err = writeManifest(db.fs, dir, &m)
 	return m.lastSeq, err
 }
+
+// checkTables reads all of the tables in dir, which Checkpoint has made.
+func (db *DB) checkTables(ctx context.Context, dir string) error {
+	if err := db.enter(); err != nil {
+		return err
+	}
+	defer db.active.Done()
+	m, err := readManifest(db.fs, dir)
+	if err != nil {
+		return err
+	}
+	tables, err := openTables(db.fs, dir, m.tables, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		for _, t := range tables {
+			t.f.Close()
+		}
+	}()
+	var buf []byte
+	for _, t := range tables {
+		for i := range t.index {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if err := db.pollClosing(); err != nil {
+				return err
+			}
+			if _, buf, err = t.readBlock(i, buf); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
