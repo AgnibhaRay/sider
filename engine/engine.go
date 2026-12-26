@@ -29,6 +29,8 @@ type DB struct {
 	log  *slog.Logger
 	lock io.Closer
 
+	cache *blockCache
+
 	// What reads use, without locks.
 	state   atomic.Pointer[readState]
 	visible atomic.Uint64
@@ -101,6 +103,9 @@ func (o *Options) setDefaults() error {
 	if o.MemtableBytes <= 0 {
 		o.MemtableBytes = 8 << 20
 	}
+	if o.CacheBytes == 0 {
+		o.CacheBytes = 32 << 20
+	}
 	if o.MaxKeySize <= 0 {
 		o.MaxKeySize = 64 << 10
 	}
@@ -132,6 +137,7 @@ func Open(opts Options) (*DB, error) {
 		opts:         opts,
 		fs:           opts.FS,
 		log:          opts.Logger,
+		cache:        newBlockCache(opts.CacheBytes),
 		overlay:      map[string]op{},
 		compactSem:   make(chan struct{}, 1),
 		changed:      make(chan struct{}),
@@ -237,6 +243,30 @@ func (db *DB) checkKey(key string) error {
 	return nil
 }
 
+// check refuses requests that cannot be carried out whatever the database holds.
+func (db *DB) check(r *request) error {
+	switch r.kind {
+	case reqPut:
+		return db.checkPut(r.key, r.value)
+	case reqPutAll:
+		for _, p := range r.pairs {
+			if err := db.checkPut(p.Key, p.Value); err != nil {
+				return err
+			}
+		}
+	case reqSet:
+		if err := db.checkPut(r.key, r.value); err != nil {
+			return err
+		}
+		if o := r.set; o.NX && o.XX || o.IfEqual != nil && (o.NX || o.XX) {
+			return errors.New("sider: NX, XX and IfEqual are mutually exclusive")
+		}
+	case reqIncr:
+		return db.checkKey(r.key)
+	}
+	return nil
+}
+
 func (db *DB) checkPut(key string, value []byte) error {
 	if err := db.checkKey(key); err != nil {
 		return err
@@ -249,24 +279,34 @@ func (db *DB) checkPut(key string, value []byte) error {
 
 // Get returns ErrNotFound for absent and expired keys.
 func (db *DB) Get(key string) (Entry, error) {
+	e, shared, err := db.view(key)
+	if shared {
+		e.Value = append(make([]byte, 0, len(e.Value)), e.Value...)
+	}
+	return e, err
+}
+
+// View is Get without a copy of the value, which must not be modified. It never
+// changes, but holding on to it can keep a larger piece of memory from being
+// freed.
+func (db *DB) View(key string) (Entry, error) {
+	e, _, err := db.view(key)
+	return e, err
+}
+
+func (db *DB) view(key string) (e Entry, shared bool, err error) {
 	r, tier, found, err := db.lookup(key, true)
 	if err != nil {
-		return Entry{}, err
+		return Entry{}, false, err
 	}
 	if !found || r.tombstone || (r.expires != 0 && expired(r.expires, db.now())) {
-		return Entry{}, ErrNotFound
+		return Entry{}, false, ErrNotFound
 	}
-	if tier == tierMemtable {
-		r.value = append(make([]byte, 0, len(r.value)), r.value...)
-	}
-	return Entry{Key: key, Value: r.value, ExpiresAt: expiryTime(r.expires), Tier: tier}, nil
+	return Entry{Key: key, Value: r.value, ExpiresAt: expiryTime(r.expires), Tier: tier}, !r.owned, nil
 }
 
 // Put stores value; ttl 0 means no expiry.
 func (db *DB) Put(key string, value []byte, ttl time.Duration) error {
-	if err := db.checkPut(key, value); err != nil {
-		return err
-	}
 	r := newRequest(reqPut, key)
 	r.value, r.set.TTL = value, ttl
 	_, _, err := db.submit(r)
@@ -277,11 +317,6 @@ func (db *DB) Put(key string, value []byte, ttl time.Duration) error {
 // after a crash find all of them or none. If a key is repeated its last value
 // wins.
 func (db *DB) PutAll(pairs []KeyValue) error {
-	for _, p := range pairs {
-		if err := db.checkPut(p.Key, p.Value); err != nil {
-			return err
-		}
-	}
 	r := newRequest(reqPutAll, "")
 	r.pairs = pairs
 	_, _, err := db.submit(r)
@@ -290,18 +325,6 @@ func (db *DB) PutAll(pairs []KeyValue) error {
 
 // Set is Put with conditions; it reports whether the value was written.
 func (db *DB) Set(key string, value []byte, opts SetOptions) (bool, error) {
-	if err := db.checkPut(key, value); err != nil {
-		return false, err
-	}
-	conditions := 0
-	for _, set := range []bool{opts.NX, opts.XX, opts.IfEqual != nil} {
-		if set {
-			conditions++
-		}
-	}
-	if conditions > 1 {
-		return false, errors.New("sider: NX, XX and IfEqual are mutually exclusive")
-	}
 	r := newRequest(reqSet, key)
 	r.value, r.set = value, opts
 	ok, _, err := db.submit(r)
@@ -340,9 +363,6 @@ func (db *DB) Persist(key string) (bool, error) {
 
 // IncrBy atomically adds delta to an integer value, creating it at 0. TTL is kept.
 func (db *DB) IncrBy(key string, delta int64) (int64, error) {
-	if err := db.checkKey(key); err != nil {
-		return 0, err
-	}
 	r := newRequest(reqIncr, key)
 	r.delta = delta
 	_, n, err := db.submit(r)
@@ -496,6 +516,8 @@ func (db *DB) Stats() Stats {
 	db.mu.Lock()
 	defer db.mu.Unlock()
 	s := Stats{
+		CacheBytes:         db.cache.bytes(),
+		BlockReads:         db.cache.reads.Load(),
 		WALBytes:           db.wal.size.Load(),
 		WALSyncs:           db.wal.syncs.Load(),
 		WriteBatches:       db.writeBatches.Load(),
@@ -543,6 +565,9 @@ func (db *DB) Close() error {
 
 		err := db.failure()
 		if err == nil {
+			if db.wal.end > db.wal.size.Load() {
+				db.wal.trim() // tidy, but not necessary
+			}
 			if err = db.wal.sync(); err != nil {
 				err = fmt.Errorf("%w: %w", ErrStorage, err)
 			}

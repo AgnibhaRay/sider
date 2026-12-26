@@ -45,7 +45,7 @@ func (s *Server) execLine(session *lineSession, line string) (reply string, ok b
 	cmd := strings.ToUpper(verb)
 	res := lineError("internal error") // reported if the command panics
 	func() {
-		defer s.recovered("line command " + s.stats.label(cmd))
+		defer s.recovered("line command", s.stats.label(cmd))
 		res = s.runLine(session, cmd, line)
 	}()
 	if res.status == "" {

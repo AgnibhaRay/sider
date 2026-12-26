@@ -55,8 +55,7 @@ func (h *eventHub) broadcast(e operationEvent) {
 
 // observe records a finished command in the metrics and the event stream.
 func (s *Server) observe(cmd, addr, key, status, tier string, took time.Duration) {
-	cmd = s.stats.label(cmd)
-	s.stats.record(cmd, status[0] == 'E', took)
+	cmd = s.stats.record(cmd, status[0] == 'E', took)
 	if s.hub.viewers.Load() > 0 {
 		s.hub.broadcast(operationEvent{
 			Timestamp: time.Now().UnixMilli(), ClientAddr: addr, Command: cmd, Key: key,

@@ -210,6 +210,9 @@ type table struct {
 	refs       atomic.Int32
 	obsolete   atomic.Bool // no longer in the manifest; delete the file once closed
 	unreadable atomic.Bool // a compaction could not read it
+
+	cache *blockCache // nil in tests of the format
+	slots []blockSlot // one per block if there is a cache
 }
 
 func openTable(f vfs.File, num uint64) (*table, error) {
@@ -335,19 +338,38 @@ func (t *table) blockFor(key string) int {
 	return sort.Search(len(t.index), func(i int) bool { return t.index[i].firstKey > key }) - 1
 }
 
-var blockPool = sync.Pool{New: func() any { return new([]byte) }}
-
-// get returns the entry for key. Its value is a copy, made only if wantValue.
-func (t *table) get(key string, wantValue bool) (r record, found bool, err error) {
-	i := t.blockFor(key)
-	if i < 0 {
-		return r, false, nil
+// cached returns block i if it is in memory.
+func (t *table) cached(i int) *cachedBlock {
+	if t.slots == nil {
+		return nil
 	}
-	pooled := blockPool.Get().(*[]byte)
-	defer blockPool.Put(pooled)
-	b, buf, err := t.readBlock(i, *pooled)
-	if cap(buf) <= maxPooledBlock {
-		*pooled = buf
+	return t.slots[i].block.Load()
+}
+
+// loadBlock reads block i for the cache.
+func (t *table) loadBlock(i int) (*cachedBlock, error) {
+	entries, _, err := t.readBlock(i, make([]byte, t.index[i].length))
+	if err != nil {
+		return nil, err
+	}
+	b := &cachedBlock{entries: entries, slot: &t.slots[i]}
+	var r record
+	for rest := entries; len(rest) > 0; {
+		start := uint32(len(entries) - len(rest))
+		var ok bool
+		if rest, ok = decodeEntry(rest, &r); !ok || start == 0 && string(r.key) != t.index[i].firstKey {
+			return nil, t.malformed(i)
+		}
+		b.starts = append(b.starts, start)
+	}
+	return b, nil
+}
+
+// search looks for key in block i on disk. The result aliases *buf.
+func (t *table) search(i int, key string, buf *[]byte) (r record, found bool, err error) {
+	b, used, err := t.readBlock(i, *buf)
+	if cap(used) <= maxPooledBlock {
+		*buf = used
 	}
 	if err != nil {
 		return r, false, err
@@ -362,11 +384,42 @@ func (t *table) get(key string, wantValue bool) (r record, found bool, err error
 			break
 		}
 	}
-	if string(r.key) != key {
-		return record{}, false, nil
+	return r, string(r.key) == key, nil
+}
+
+var blockPool = sync.Pool{New: func() any { return new([]byte) }}
+
+// get returns the entry for key, without the key itself. The value is only valid
+// if wantValue is set.
+func (t *table) get(key string, wantValue bool) (r record, found bool, err error) {
+	i := t.blockFor(key)
+	if i < 0 {
+		return r, false, nil
+	}
+	b := t.cached(i)
+	if b == nil && t.slots != nil && t.cache.missed(&t.slots[i], int64(t.index[i].length)) {
+		if b, err = t.loadBlock(i); err != nil {
+			return r, false, err
+		}
+		t.cache.add(b)
+	}
+	if b != nil {
+		if !b.used.Load() { // a store would slow down other readers
+			b.used.Store(true)
+		}
+		r, found = b.find(key)
+		r.key = nil
+		return r, found, nil
+	}
+
+	pooled := blockPool.Get().(*[]byte)
+	defer blockPool.Put(pooled)
+	r, found, err = t.search(i, key, pooled)
+	if err != nil || !found {
+		return record{}, false, err
 	}
 	value := r.value
-	r.key, r.value = nil, nil
+	r.key, r.value, r.owned = nil, nil, true
 	if wantValue {
 		r.value = append(make([]byte, 0, len(value)), value...)
 	}
@@ -399,7 +452,9 @@ func (it *tableIter) next() {
 		if it.nextBlock == len(it.t.index) {
 			return
 		}
-		if it.rest, it.buf, it.failed = it.t.readBlock(it.nextBlock, it.buf); it.failed != nil {
+		if b := it.t.cached(it.nextBlock); b != nil {
+			it.rest = b.entries
+		} else if it.rest, it.buf, it.failed = it.t.readBlock(it.nextBlock, it.buf); it.failed != nil {
 			return
 		}
 		it.nextBlock++
@@ -475,12 +530,12 @@ func (db *DB) buildTable(it iterator, maxEntries uint64, dropDead bool, poll fun
 	if err := db.fs.SyncDir(db.opts.Dir); err != nil {
 		return nil, fmt.Errorf("write table: %w", err)
 	}
-	t, err := openTableFile(db.fs, db.opts.Dir, num)
+	t, err := openTableFile(db.fs, db.opts.Dir, num, db.cache)
 	keep = err == nil
 	return t, err
 }
 
-func openTableFile(fsys vfs.FS, dir string, num uint64) (*table, error) {
+func openTableFile(fsys vfs.FS, dir string, num uint64, cache *blockCache) (*table, error) {
 	f, err := fsys.OpenFile(tableName(dir, num), os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
@@ -490,5 +545,6 @@ func openTableFile(fsys vfs.FS, dir string, num uint64) (*table, error) {
 		f.Close()
 		return nil, err
 	}
+	t.cache, t.slots = cache, make([]blockSlot, len(t.index))
 	return t, nil
 }

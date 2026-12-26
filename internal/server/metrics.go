@@ -66,8 +66,13 @@ func (st *serverStats) label(cmd string) string {
 	return cmd
 }
 
-func (st *serverStats) record(label string, failed bool, took time.Duration) {
-	c := st.commands[label]
+// record counts a finished command and returns its label.
+func (st *serverStats) record(cmd string, failed bool, took time.Duration) (label string) {
+	c := st.commands[cmd]
+	if c == nil {
+		cmd = unknownLabel
+		c = st.commands[cmd]
+	}
 	c.count.Add(1)
 	if failed {
 		c.errors.Add(1)
@@ -78,6 +83,7 @@ func (st *serverStats) record(label string, failed bool, took time.Duration) {
 	bucket, _ := slices.BinarySearch(latencyBuckets, took)
 	st.buckets[bucket].Add(1)
 	st.latencySum.Add(int64(took))
+	return cmd
 }
 
 // sampleRate updates opsPerSec every second until ctx is done.
@@ -131,6 +137,7 @@ func (s *Server) writeMetrics(out io.Writer) error {
 	gauge("immutable_memtables", "Memtables waiting to be flushed.", e.ImmutableMemtables)
 	gauge("tables", "Live table files.", e.Tables)
 	gauge("table_bytes", "Bytes in live table files.", e.TableBytes)
+	gauge("cache_bytes", "Bytes of tables kept in memory.", e.CacheBytes)
 	gauge("wal_bytes", "Bytes in the write-ahead log.", e.WALBytes)
 	gauge("last_sequence", "Sequence number of the newest write.", e.LastSequence)
 	counter("wal_syncs_total", "Write-ahead log fsyncs.", e.WALSyncs)
@@ -144,6 +151,7 @@ func (s *Server) writeMetrics(out io.Writer) error {
 	counter("write_failures_total", "Writes refused because of a storage failure.", e.WriteFailures)
 	counter("bloom_checks_total", "Bloom filter lookups.", e.BloomChecks)
 	counter("bloom_skips_total", "Table reads avoided by a Bloom filter.", e.BloomSkips)
+	counter("block_reads_total", "Table blocks that lookups had to read from the disk.", e.BlockReads)
 	gauge("recovered_records", "WAL records replayed at startup.", e.RecoveredRecords)
 	gauge("recovery_dropped_bytes", "Bytes of damaged WAL tail set aside at startup.", e.RecoveryDropped)
 

@@ -87,7 +87,7 @@ func (db *DB) recover() error {
 		}
 	}
 
-	tables, err := openTables(db.fs, dir, m.tables)
+	tables, err := openTables(db.fs, dir, m.tables, db.cache)
 	if err != nil {
 		return err
 	}
@@ -115,7 +115,7 @@ func (db *DB) recover() error {
 			return fmt.Errorf("sider: %w", err)
 		}
 		db.wal.num = num
-		db.wal.size.Store(walHeaderSize)
+		db.wal.start(walHeaderSize)
 		m.walSegment, m.nextFile = num, db.nextFile
 		if _, err := writeManifest(db.fs, dir, m); err != nil {
 			return fmt.Errorf("sider: %w", err)
@@ -168,7 +168,7 @@ func listTables(fsys vfs.FS, dir string) ([]uint64, error) {
 	return nums, nil
 }
 
-func openTables(fsys vfs.FS, dir string, metas []tableMeta) (tables []*table, err error) {
+func openTables(fsys vfs.FS, dir string, metas []tableMeta, cache *blockCache) (tables []*table, err error) {
 	defer func() {
 		if err != nil {
 			for _, t := range tables {
@@ -177,7 +177,7 @@ func openTables(fsys vfs.FS, dir string, metas []tableMeta) (tables []*table, er
 		}
 	}()
 	for _, meta := range metas {
-		t, err := openTableFile(fsys, dir, meta.num)
+		t, err := openTableFile(fsys, dir, meta.num, cache)
 		if errors.Is(err, fs.ErrNotExist) {
 			return tables, corruptf("table %s is missing", tableName(dir, meta.num))
 		}
@@ -268,15 +268,17 @@ func (db *DB) replay(segs []segment, first uint64) error {
 // resume prepares the newest segment for appending after its valid part.
 func (db *DB) resume(name string, valid, size int64) error {
 	if valid < size {
-		saved, err := setAsideTail(db.fs, name, valid, db.now())
+		damaged, saved, err := cutTail(db.fs, name, valid, db.now())
 		if err != nil {
 			return fmt.Errorf("sider: set aside damaged WAL tail: %w", err)
 		}
-		db.recoveryDropped += size - valid
-		db.log.Error("sider: the WAL ends in incomplete or damaged data, which was set aside",
-			"wal", name, "offset", valid, "bytes", size-valid, "saved_to", saved)
+		if damaged > 0 {
+			db.recoveryDropped += damaged
+			db.log.Error("sider: the WAL ends in incomplete or damaged data, which was set aside",
+				"wal", name, "offset", valid, "bytes", damaged, "saved_to", saved)
+		}
 	}
-	f, err := db.fs.OpenFile(name, os.O_RDWR|os.O_APPEND, 0)
+	f, err := db.fs.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
 		return fmt.Errorf("sider: open WAL: %w", err)
 	}
@@ -294,7 +296,7 @@ func (db *DB) resume(name string, valid, size int64) error {
 	if err := f.Sync(); err != nil {
 		return fmt.Errorf("sider: sync WAL: %w", err)
 	}
-	db.wal.size.Store(valid)
+	db.wal.start(valid)
 	return nil
 }
 

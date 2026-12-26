@@ -19,9 +19,10 @@ func (r *Result[T]) Result() (T, error) { return r.val, r.err }
 
 // Pipeline collects commands and sends them together, saving round trips. The
 // commands run in order but not as a transaction: others may run in between,
-// and after a connection error some may have run. The server syncs each write to
-// disk before the next and sends replies in bulk, so thousands of writes in one
-// pipeline can exceed ReadTimeout. It is not safe for concurrent use.
+// and after a connection error some may have run. The writes share disk syncs, so
+// that thousands take little longer than one. A server before 2.3 syncs each
+// before the next, which can exceed ReadTimeout. It is not safe for concurrent
+// use.
 type Pipeline struct {
 	c          *Client
 	buf        []byte

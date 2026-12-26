@@ -26,6 +26,7 @@ import (
 // Store is the part of *engine.DB the server uses.
 type Store interface {
 	Get(key string) (engine.Entry, error)
+	View(key string) (engine.Entry, error)
 	Put(key string, value []byte, ttl time.Duration) error
 	PutAll(pairs []engine.KeyValue) error
 	Set(key string, value []byte, opts engine.SetOptions) (bool, error)
@@ -35,6 +36,7 @@ type Store interface {
 	Persist(key string) (bool, error)
 	IncrBy(key string, delta int64) (int64, error)
 	ClearPrefix(prefix string) (int, error)
+	Run(ops []engine.Op) int
 	Scan(opts engine.ScanOptions) (entries []engine.Entry, next string, err error)
 	Count(prefix string) (int, error)
 	Compact(ctx context.Context) error
@@ -303,7 +305,7 @@ func (s *Server) startCompaction() {
 	go func() {
 		defer s.background.Done()
 		defer s.compacting.Store(false)
-		defer s.recovered("compaction")
+		defer s.recovered("compaction", "")
 		if err := s.store.Compact(s.ctx); err != nil && s.ctx.Err() == nil {
 			s.log.Error("compaction failed", "error", err)
 		}

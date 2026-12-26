@@ -16,7 +16,7 @@ func (osFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
 	if err != nil {
 		return nil, err // not f: a nil *os.File in a File is not a nil File
 	}
-	return f, nil
+	return osFile{f}, nil
 }
 
 func (osFS) SyncDir(dir string) error {

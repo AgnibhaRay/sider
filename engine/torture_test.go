@@ -155,6 +155,76 @@ type mutation struct {
 	want    any
 	wantErr error
 	run     func(db *DB) (any, error)
+
+	op Op // the same for Run, unless its Kind is 0
+}
+
+// apply is what the engine should do for o: change m, which holds no expired
+// entries, and fill in the results.
+func (m model) apply(o *Op, now int64) {
+	old, exists := m[o.Key]
+	set := func(key string, e modelEntry) {
+		if m[key] = e; expired(e.expires, now) {
+			delete(m, key)
+		}
+	}
+	switch o.Kind {
+	case OpGet:
+		if !exists {
+			o.Err = ErrNotFound
+			return
+		}
+		o.Entry = Entry{Key: o.Key, Value: []byte(old.value), ExpiresAt: expiryTime(old.expires)}
+	case OpSet:
+		if o.ReturnOld && exists {
+			o.Entry = Entry{Key: o.Key, Value: []byte(old.value), ExpiresAt: expiryTime(old.expires)}
+		}
+		c := o.Set
+		o.OK = !(c.NX && exists || c.XX && !exists || c.IfEqual != nil && !(exists && old.value == string(*c.IfEqual)))
+		if e := (modelEntry{value: string(o.Value)}); o.OK {
+			if c.TTL != 0 {
+				e.expires = now + int64(c.TTL)
+			} else if c.KeepTTL {
+				e.expires = old.expires
+			}
+			set(o.Key, e)
+		}
+	case OpPutAll:
+		for _, p := range o.Pairs {
+			set(p.Key, modelEntry{value: string(p.Value)})
+		}
+	case OpDelete:
+		before := len(m)
+		for _, k := range o.Keys {
+			delete(m, k)
+		}
+		o.N = int64(before - len(m))
+	case OpDeleteIfEqual:
+		if o.OK = exists && old.value == string(o.Value); o.OK {
+			delete(m, o.Key)
+		}
+	case OpExpire:
+		if o.OK = exists; exists {
+			set(o.Key, modelEntry{old.value, o.At.UnixNano()})
+		}
+	case OpPersist:
+		if o.OK = old.expires != 0; exists {
+			m[o.Key] = modelEntry{value: old.value}
+		}
+	case OpIncr:
+		n, err := int64(0), error(nil)
+		if exists {
+			n, err = strconv.ParseInt(old.value, 10, 64)
+		}
+		if err != nil {
+			o.Err = ErrNotInteger
+		} else if sum := n + o.Delta; o.Delta != 0 && (o.Delta > 0) != (sum > n) {
+			o.Err = ErrOverflow
+		} else {
+			o.N = sum
+			m[o.Key] = modelEntry{strconv.FormatInt(sum, 10), old.expires}
+		}
+	}
 }
 
 func randomValue(rng *rand.Rand) string {
@@ -206,10 +276,12 @@ func randomMutation(rng *rand.Rand, cur model, now int64) mutation {
 		}
 		m.name = fmt.Sprintf("PutAll(%d pairs)", len(pairs))
 		m.run = func(db *DB) (any, error) { return nil, db.PutAll(pairs) }
+		m.op = Op{Kind: OpPutAll, Pairs: pairs}
 	case op < 35:
 		m.name = fmt.Sprintf("Put(%q, %d bytes, %v)", key, len(value), ttl)
 		put(ttl, false)
 		m.run = func(db *DB) (any, error) { return nil, db.Put(key, []byte(value), ttl) }
+		m.op = Op{Kind: OpSet, Key: key, Value: []byte(value), Set: SetOptions{TTL: ttl}}
 	case op < 55:
 		opts := SetOptions{TTL: ttl, KeepTTL: rng.Intn(2) == 0}
 		ok := true
@@ -231,6 +303,7 @@ func randomMutation(rng *rand.Rand, cur model, now int64) mutation {
 		}
 		m.want = ok
 		m.run = func(db *DB) (any, error) { return db.Set(key, []byte(value), opts) }
+		m.op = Op{Kind: OpSet, Key: key, Value: []byte(value), Set: opts, ReturnOld: rng.Intn(2) == 0}
 	case op < 67:
 		keys := []string{key}
 		for range rng.Intn(4) {
@@ -242,6 +315,7 @@ func randomMutation(rng *rand.Rand, cur model, now int64) mutation {
 		}
 		m.name, m.want = fmt.Sprintf("Delete(%q)", keys), before-len(m.next)
 		m.run = func(db *DB) (any, error) { return db.Delete(keys...) }
+		m.op = Op{Kind: OpDelete, Keys: keys}
 	case op < 72:
 		expect := []byte(old.value)
 		if rng.Intn(3) == 0 {
@@ -253,6 +327,7 @@ func randomMutation(rng *rand.Rand, cur model, now int64) mutation {
 		}
 		m.name, m.want = fmt.Sprintf("DeleteIfEqual(%q)", key), ok
 		m.run = func(db *DB) (any, error) { return db.DeleteIfEqual(key, expect) }
+		m.op = Op{Kind: OpDeleteIfEqual, Key: key, Value: expect}
 	case op < 86:
 		delta := int64(rng.Intn(21) - 10)
 		if rng.Intn(10) == 0 {
@@ -274,6 +349,7 @@ func randomMutation(rng *rand.Rand, cur model, now int64) mutation {
 		}
 		m.name = fmt.Sprintf("IncrBy(%q, %d)", key, delta)
 		m.run = func(db *DB) (any, error) { return db.IncrBy(key, delta) }
+		m.op = Op{Kind: OpIncr, Key: key, Delta: delta}
 	case op < 93:
 		at := now + rng.Int63n(int64(100*time.Second)) - int64(10*time.Second)
 		if exists {
@@ -284,12 +360,14 @@ func randomMutation(rng *rand.Rand, cur model, now int64) mutation {
 		}
 		m.name, m.want = fmt.Sprintf("Expire(%q, %+d)", key, at-now), exists
 		m.run = func(db *DB) (any, error) { return db.Expire(key, time.Unix(0, at)) }
+		m.op = Op{Kind: OpExpire, Key: key, At: time.Unix(0, at)}
 	case op < 96:
 		m.name, m.want = fmt.Sprintf("Persist(%q)", key), exists && old.expires != 0
 		if exists {
 			m.next[key] = modelEntry{value: old.value}
 		}
 		m.run = func(db *DB) (any, error) { return db.Persist(key) }
+		m.op = Op{Kind: OpPersist, Key: key}
 	default:
 		prefix := []string{"", "a/", "b/1", key, "zz"}[rng.Intn(5)]
 		before := len(m.next)
@@ -336,6 +414,12 @@ func newTorture(t *testing.T, seed int64, mode SyncMode) *torture {
 	}
 	if rng.Intn(3) == 0 {
 		h.opts.MemtableEntries = 1 + rng.Intn(8)
+	}
+	switch rng.Intn(3) {
+	case 0:
+		h.opts.CacheBytes = -1
+	case 1:
+		h.opts.CacheBytes = 1 + rng.Int63n(20000) // full all the time
 	}
 	h.mount()
 	return h
@@ -399,6 +483,84 @@ func (h *torture) write() {
 	}
 }
 
+// batch does several writes and reads with one call.
+func (h *torture) batch() {
+	now := h.now()
+	acked := h.states[h.acked].live(now)
+	var ops []Op
+	for state := maps.Clone(acked); len(ops) == 0 || h.rng.Intn(8) > 0; {
+		op := Op{Kind: OpGet, Key: modelKey(h.rng.Intn(modelKeys))}
+		if h.rng.Intn(4) > 0 {
+			op = randomMutation(h.rng, state, now).op
+		}
+		if op.Kind == 0 {
+			continue // ClearPrefix cannot be in a batch
+		}
+		ops = append(ops, op)
+		state.apply(&op, now)
+	}
+	h.logf("batch: %+v", ops)
+	for done := 0; done < len(ops); {
+		n := h.db.Run(ops[done:])
+		if n < 1 || n > len(ops)-done {
+			h.fatalf("Run did %d of %d", n, len(ops)-done)
+		}
+		done += n
+	}
+
+	// A disk that cannot be read makes single operations fail. One that cannot be
+	// written makes all writes fail, which may then still turn up after a crash.
+	var failure error
+	writes, failed := 0, 0
+	for _, o := range ops {
+		bad := o.Err != nil && h.excused(o.Err)
+		if o.Kind != OpGet {
+			writes++
+			if bad {
+				failed++
+			}
+		}
+		if bad {
+			failure = o.Err
+		}
+	}
+	h.logf("  %d of %d writes failed: %v", failed, writes, failure)
+	nothing := writes > 0 && failed == writes
+	state := maps.Clone(acked)
+	changed := false
+	for i, got := range ops {
+		want := Op{
+			Kind: got.Kind, Key: got.Key, Keys: got.Keys, Pairs: got.Pairs, Value: got.Value,
+			Set: got.Set, ReturnOld: got.ReturnOld, At: got.At, Delta: got.Delta,
+		}
+		bad := got.Err != nil && h.excused(got.Err)
+		if bad && (!nothing || !errors.Is(got.Err, ErrStorage)) {
+			continue // the second is one that could not read what it needed
+		}
+		next := maps.Clone(state)
+		next.apply(&want, now)
+		if got.Kind == OpGet && nothing {
+			want.Entry, want.Err = Entry{}, nil
+			acked.apply(&want, now)
+		}
+		if !bad && (got.OK != want.OK || got.N != want.N || !errors.Is(got.Err, want.Err) ||
+			got.Entry.Key != want.Entry.Key || entryOf(got.Entry) != entryOf(want.Entry)) {
+			h.fatalf("operation %d of the batch: got %+v, want %+v", i, got, want)
+		}
+		if next.diff(state) != "" {
+			h.states = append(h.states, next)
+			changed = true
+		}
+		state = next
+	}
+	if changed && !nothing {
+		h.acked = len(h.states) - 1
+		if h.opts.Sync == SyncAlways {
+			h.durable = h.acked
+		}
+	}
+}
+
 // synced records the result of an operation that makes everything durable.
 func (h *torture) synced(name string, err error) bool {
 	h.logf("%s: %v", name, err)
@@ -444,8 +606,10 @@ func (h *torture) checkpoint() {
 // step does one random thing.
 func (h *torture) step() {
 	switch n := h.rng.Intn(100); {
-	case n < 80:
+	case n < 60:
 		h.write()
+	case n < 80:
+		h.batch()
 	case n < 88:
 		h.clock.advance(time.Duration(h.rng.Intn(20)) * time.Second)
 	case n < 92:
@@ -756,6 +920,25 @@ func TestTortureCrashChain(t *testing.T) {
 		}
 		h.open(0)
 		h.keepsWorking()
+	})
+}
+
+// Some operations of a batch cannot read what they need, and then the power goes
+// while the others are written.
+func TestTortureBatchUnreadable(t *testing.T) {
+	forSeeds(t, 200, func(t *testing.T, seed int64) {
+		h := newTorture(t, seed, SyncMode(seed%3))
+		h.open(0)
+		for range 25 {
+			h.write()
+		}
+		h.flush()
+		h.fault = h.ffs.Add(vfs.FaultRule{Op: vfs.OpRead, Path: "*.sst"})
+		h.disk.SetCrashPoint(h.disk.Ops() + 1 + h.rng.Int63n(4))
+		for i := 0; i < 5 && !h.disk.Crashed(); i++ {
+			h.batch()
+		}
+		h.powerLoss(h.rng)
 	})
 }
 
@@ -1524,7 +1707,8 @@ func TestTortureBitFlips(t *testing.T) {
 			for _, f := range files {
 				if strings.Contains(f.Name(), ".corrupt-") {
 					tail := readFile(t, c, filepath.Join("db", f.Name()))
-					if !bytes.HasSuffix(raw, tail) {
+					// Zeros at the end could be reserved space, and are not saved.
+					if !bytes.HasSuffix(bytes.TrimRight(raw, "\x00"), tail) {
 						t.Fatalf("%s: the saved tail is not the one cut off", what)
 					}
 					saved = int64(len(tail))

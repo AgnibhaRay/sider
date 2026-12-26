@@ -53,7 +53,7 @@ Also available: `Backup`, `Del`, `Exists`, `Incr`, `IncrBy`, `Expire`, `Persist`
 * `ReadTimeout` (default 5s) limits silence, not total time. Only the context limits a whole call, so always set one. `Backup` and `ClearPrefix` ignore `ReadTimeout`, because the server may work for a long time before it answers.
 * After a network failure a command is retried (`MaxRetries`, default 2) if none of it was sent, or if repeating it changes neither the state nor the reply: reads, plain `Set`, `MSet`, `Expire`, `Extend`. `Incr`, `Del`, `Publish`, `Backup`, conditional `Set` and `ClearPrefix` are not repeated once sent; after an error they may or may not have happened. Timeouts are never retried.
 * A connection that saw an error or a cancellation is closed, never reused.
-* `MSet` is atomic and syncs to disk once, however many keys it has. The server refuses more than 64 MiB or 524,287 pairs in one call, so load large amounts in batches of a few thousand keys. `Pipeline` saves round trips but is not a transaction, and the server syncs its writes one after another, a few milliseconds each on a laptop: use `MSet` for bulk writes, and allow for the time in the context.
+* `MSet` is atomic and syncs to disk once, however many keys it has. The server refuses more than 64 MiB or 524,287 pairs in one call, so load large amounts in batches of a few thousand keys. `Pipeline` saves round trips but is not a transaction. Its writes share disk syncs too, unless the server is older than 2.3: that syncs them one after another, a few milliseconds each on a laptop, so use `MSet` for bulk writes there, and allow for the time in the context.
 
 ## Cache-aside with JSON
 

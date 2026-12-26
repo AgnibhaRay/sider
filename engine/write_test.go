@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -41,12 +42,21 @@ func (g *gateFS) OpenFile(name string, flag int, perm fs.FileMode) (vfs.File, er
 	return gateFile{f, g}, nil
 }
 
-func (f gateFile) Sync() error {
+func (f gateFile) wait() {
 	if f.fs.held.Load() {
 		f.fs.waiting <- struct{}{}
 		<-f.fs.release
 	}
+}
+
+func (f gateFile) Sync() error {
+	f.wait()
 	return f.File.Sync()
+}
+
+func (f gateFile) SyncData() error {
+	f.wait()
+	return f.File.SyncData()
 }
 
 func (db *DB) queued() int {
@@ -496,7 +506,7 @@ func TestSegmentCreationFailure(t *testing.T) {
 		{Op: vfs.OpOpen, Path: "sider.wal.*", Nth: 1},
 		{Op: vfs.OpOpen, Path: "sider.wal.*", Nth: 1, After: true},
 		{Op: vfs.OpWrite, Path: "sider.wal.*", Nth: 1, ShortWrite: 3},
-		{Op: vfs.OpSync, Path: "sider.wal.*", Nth: 1},
+		{Op: vfs.OpSync, Path: "sider.wal.*", Nth: 2}, // the first is of the old segment
 		{Op: vfs.OpSyncDir, Nth: 1},
 	} {
 		fault := ffs.Add(rule)
@@ -515,7 +525,7 @@ func TestSegmentCreationFailure(t *testing.T) {
 	// If the leftover cannot be removed, appending has to stop.
 	db, ffs = faulty(t, Options{})
 	mustPut(t, db, "k", "1")
-	ffs.Add(vfs.FaultRule{Op: vfs.OpSync, Path: "sider.wal.*", Nth: 1})
+	ffs.Add(vfs.FaultRule{Op: vfs.OpSync, Path: "sider.wal.*", Nth: 2})
 	ffs.Add(vfs.FaultRule{Op: vfs.OpRemove})
 	wantErr(t, db.Flush(bg), ErrStorage)
 	wantReadOnly(t, db, vfs.ErrInjected)
@@ -653,5 +663,80 @@ func TestNoRotationAfterAFailedSync(t *testing.T) {
 	wantErr(t, db.Put("k", nil, 0), ErrReadOnly)
 	if n := db.wal.num; n != 1 {
 		t.Errorf("writing to segment %d", n)
+	}
+}
+
+// The log is kept longer than what it holds, but only while it is written to.
+func TestReservedSpace(t *testing.T) {
+	db := mustOpen(t, Options{Dir: t.TempDir()})
+	name := func(n uint64) string { return segmentName(db.opts.WALPath, n) }
+	fileSize := func(n uint64) int64 {
+		info, err := os.Stat(name(n))
+		must(t, err)
+		return info.Size()
+	}
+	want := map[string]string{}
+	lengths := map[int64]bool{}
+	for i := range 200 {
+		k := fmt.Sprint("k", i)
+		mustPut(t, db, k, strings.Repeat("v", 100))
+		want[k] = strings.Repeat("v", 100)
+		if fileSize(1) <= db.Stats().WALBytes {
+			t.Fatalf("write %d: the file has %d bytes for %d", i, fileSize(1), db.Stats().WALBytes)
+		}
+		lengths[fileSize(1)] = true
+	}
+	if len(lengths) > 8 {
+		t.Errorf("200 writes made the file longer %d times", len(lengths))
+	}
+
+	// What a killed process leaves is not damage.
+	left := mustOpen(t, Options{Dir: copyDir(t, db.opts.Dir)})
+	wantDump(t, left, want)
+	if n := left.Stats().RecoveryDropped; n != 0 {
+		t.Errorf("%d bytes taken for damage", n)
+	}
+	if files := glob(t, left.opts.Dir, "*.corrupt-*"); len(files) > 0 {
+		t.Errorf("set aside %v", files)
+	}
+
+	used := db.Stats().WALBytes
+	db.wal.fs = keepFiles{db.fs}
+	db.fs = db.wal.fs
+	must(t, db.Flush(bg))
+	if got := fileSize(1); got != used {
+		t.Errorf("a finished segment has %d bytes, want %d", got, used)
+	}
+	mustPut(t, db, "last", "1")
+	used = db.Stats().WALBytes - used
+	must(t, db.Close())
+	if got := fileSize(2); got != used && got != db.wal.size.Load() {
+		t.Errorf("the closed log has %d bytes, want %d", got, used)
+	}
+}
+
+// keepFiles removes nothing.
+type keepFiles struct{ vfs.FS }
+
+func (keepFiles) Remove(string) error { return nil }
+
+// No room to reserve is no reason to refuse a write that fits.
+func TestReservingFails(t *testing.T) {
+	db, ffs := faulty(t, Options{})
+	fault := ffs.Add(vfs.FaultRule{Op: vfs.OpWrite, Path: "sider.wal.*", ShortWrite: 10, Nth: 2})
+	for i := range 50 {
+		mustPut(t, db, fmt.Sprint("k", i), "v")
+	}
+	if fault.Fired() != 1 {
+		t.Errorf("fired %d times", fault.Fired())
+	}
+	must(t, db.Health())
+	info, err := os.Stat(segmentName(db.opts.WALPath, 1))
+	must(t, err)
+	if want := db.Stats().WALBytes; info.Size() != want {
+		t.Errorf("the log has %d bytes, want %d", info.Size(), want)
+	}
+	if n, err := reopen(t, db).Count(""); n != 50 || err != nil {
+		t.Errorf("%d keys, %v", n, err)
 	}
 }

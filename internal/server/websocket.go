@@ -63,7 +63,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	gone := make(chan struct{})
 	go func() {
 		defer close(gone)
-		defer s.recovered("websocket reader")
+		defer s.recovered("websocket reader", "")
 		for {
 			// A live peer answers our pings, so silence means it is gone.
 			nc.SetReadDeadline(time.Now().Add(2*s.wsPing + 5*time.Second))

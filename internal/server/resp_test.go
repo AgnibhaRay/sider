@@ -313,6 +313,10 @@ func TestRESPProtocolErrors(t *testing.T) {
 	}
 }
 
+func readCommand(r *bufio.Reader, lim respLimits) ([][]byte, error) {
+	return (&commandReader{r: r}).read(lim)
+}
+
 func parse(input string) ([][]byte, error) {
 	return readCommand(bufio.NewReader(strings.NewReader(input)), respLimits{maxRESPArgs, 32 << 20, maxRequestBytes})
 }

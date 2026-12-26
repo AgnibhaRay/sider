@@ -10,7 +10,7 @@ import (
 
 // windowsFile truncates through a second handle, because Windows refuses to
 // change the size of a file through a handle opened for append.
-type windowsFile struct{ *os.File }
+type windowsFile struct{ osFile }
 
 func (f windowsFile) Truncate(size int64) error { return os.Truncate(f.Name(), size) }
 
@@ -19,7 +19,7 @@ func (osFS) OpenFile(name string, flag int, perm fs.FileMode) (File, error) {
 	if err != nil {
 		return nil, err
 	}
-	return windowsFile{f}, nil
+	return windowsFile{osFile{f}}, nil
 }
 
 // SyncDir only checks that dir exists: Windows has no directory fsync, and NTFS

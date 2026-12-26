@@ -375,7 +375,7 @@ func TestParseConfigDefaults(t *testing.T) {
 	}
 	want := config{
 		port: "127.0.0.1:4000", httpPort: "127.0.0.1:4001", dataDir: "data", walFile: "sider.wal", name: "sider-primary",
-		memtableBytes: 8 << 20, sync: "always", syncMode: engine.SyncAlways, syncInterval: 100 * time.Millisecond,
+		memtableBytes: 8 << 20, cacheBytes: 32 << 20, sync: "always", syncMode: engine.SyncAlways, syncInterval: 100 * time.Millisecond,
 		maxClients: 10000, logFormat: "text",
 	}
 	if !reflect.DeepEqual(c, want) {

@@ -165,9 +165,11 @@ func TestCompact(t *testing.T) {
 	mustPut(t, db, "c", "3")
 	must(t, db.Compact(bg))
 	s := db.Stats()
-	if s.Tables != 1 || len(glob(t, db.opts.Dir, "*.sst")) != 1 {
-		t.Fatalf("%d tables, files %v", s.Tables, glob(t, db.opts.Dir, "*.sst"))
+	if s.Tables != 1 {
+		t.Fatalf("%d tables", s.Tables)
 	}
+	// The compactor may be deleting them just now.
+	eventually(t, "the old files are gone", func() bool { return len(glob(t, db.opts.Dir, "*.sst")) == 1 })
 	must(t, db.Compact(bg))
 	if n := db.Stats().Compactions; n != s.Compactions {
 		t.Error("rewrote a table that has nothing to drop")
@@ -184,9 +186,10 @@ func TestCompact(t *testing.T) {
 	_, err := db.ClearPrefix("")
 	must(t, err)
 	must(t, db.Compact(bg))
-	if n := db.Stats().Tables; n != 0 || len(glob(t, db.opts.Dir, "*.sst")) != 0 {
+	if n := db.Stats().Tables; n != 0 {
 		t.Errorf("%d tables hold no data", n)
 	}
+	eventually(t, "their files are gone", func() bool { return len(glob(t, db.opts.Dir, "*.sst")) == 0 })
 	db = reopen(t, db)
 	wantDump(t, db, map[string]string{})
 	mustPut(t, db, "k", "v")

@@ -15,6 +15,10 @@ func OS() FS { return osFS{} }
 
 type osFS struct{}
 
+type osFile struct{ *os.File }
+
+func (f osFile) SyncData() error { return syncData(f.File) }
+
 func (osFS) Remove(name string) error                    { return os.Remove(name) }
 func (osFS) Rename(oldName, newName string) error        { return os.Rename(oldName, newName) }
 func (osFS) Link(oldName, newName string) error          { return os.Link(oldName, newName) }

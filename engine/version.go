@@ -42,6 +42,7 @@ func (db *DB) unref(s *tableSet) {
 			continue
 		}
 		t.f.Close() // read-only; nothing to lose
+		t.cache.drop(t)
 		if t.obsolete.Load() {
 			// The last reference may be a reader's, which must not wait for
 			// disk writes, so the file is deleted by the compactor.
@@ -108,8 +109,8 @@ const (
 )
 
 // lookup returns the newest entry for key, which may be a tombstone or
-// expired. The value is only valid if wantValue is set, and may alias the
-// memtable, so it must not be modified or handed out.
+// expired. The value is only valid if wantValue is set. Unless it is owned it
+// aliases a memtable or the cache, so it must not be modified.
 func (db *DB) lookup(key string, wantValue bool) (r record, tier string, found bool, err error) {
 	for {
 		st := db.state.Load()

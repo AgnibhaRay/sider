@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"fmt"
 	"hash/crc32"
@@ -26,7 +27,15 @@ const (
 	// probeSize is how much room the WAL must have for writes to count as
 	// working again after one has failed.
 	probeSize = 64 << 10
+
+	// The segment being appended to is kept longer than its contents, by as much
+	// as it holds within these limits.
+	minReserve = 4 << 10
+	maxReserve = 256 << 10
 )
+
+// zeros is what space is reserved with.
+var zeros [maxReserve]byte
 
 func walHeader(id uint64) []byte {
 	return appendCRC(le.AppendUint64([]byte(walMagic), id), 0)
@@ -118,18 +127,27 @@ func listSegments(fsys vfs.FS, base string) ([]segment, error) {
 
 // wal is the segment being appended to. Only the write leader appends and
 // rotates; sync may also be called by the interval syncer.
+//
+// A file that grows with every write makes every sync wait for the filesystem to
+// record the new length too, which takes several times as long as writing the
+// data. So zeros are written ahead of the records, which then overwrite them. A
+// record cannot start with zeros, so after a crash they mark the end. No segment
+// has them once there is a newer one, nor after Close.
 type wal struct {
 	fs   vfs.FS
 	base string
 	id   uint64 // of the database
 	num  uint64
-	size atomic.Int64
+	size atomic.Int64 // of the contents
+	end  int64        // of the file; only zeros in between
+	full bool         // there was no room to reserve
 
-	mu    sync.Mutex // held while syncing or replacing file
-	file  vfs.File
-	lost  error // of the first sync that failed; guarded by mu
-	dirty atomic.Bool
-	syncs atomic.Uint64
+	mu     sync.Mutex // held while syncing or replacing file
+	file   vfs.File
+	lost   error       // of the first sync that failed; guarded by mu
+	dirty  atomic.Bool // there is something to sync
+	shrunk atomic.Bool // there is a truncation to sync; set before dirty
+	syncs  atomic.Uint64
 }
 
 // createSegment makes an empty segment durable. If that fails it is removed
@@ -140,7 +158,7 @@ type wal struct {
 // A file that is already there is not ours, or it would have been found at open.
 func createSegment(fsys vfs.FS, base string, num, id uint64) (vfs.File, error) {
 	name := segmentName(base, num)
-	f, err := fsys.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR|os.O_APPEND, 0o600)
+	f, err := fsys.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err == nil {
 		if _, err = f.Write(walHeader(id)); err == nil {
 			err = f.Sync()
@@ -173,38 +191,70 @@ func createSegment(fsys vfs.FS, base string, num, id uint64) (vfs.File, error) {
 // append writes buf, or leaves the segment as it was.
 func (w *wal) append(buf []byte) error {
 	size := w.size.Load()
-	n, err := w.file.Write(buf)
+	n, err := w.file.WriteAt(buf, size)
 	if err == nil && n < len(buf) {
 		err = io.ErrShortWrite
 	}
 	if err != nil {
 		err = fmt.Errorf("append to WAL: %w", err)
-		if undo := w.file.Truncate(size); undo != nil {
+		if undo := w.trim(); undo != nil {
 			return fatalError{fmt.Errorf("%w; rolling back: %w", err, undo)}
 		}
-		// The next sync, at the latest the one in rotate, has to make the
-		// truncation durable too. Set after it, or a concurrent sync could take
-		// the mark and miss the truncation.
-		w.dirty.Store(true)
 		return err
 	}
-	w.size.Store(size + int64(n))
+	size += int64(n)
+	w.size.Store(size)
+	if size > w.end {
+		w.end = size
+		w.reserve()
+	}
 	w.dirty.Store(true)
 	return nil
 }
 
-// probe checks that the segment can take size bytes, and removes them again. A
-// crash in between leaves a tail that recovery sets aside.
+// trim cuts off what follows the contents.
+func (w *wal) trim() error {
+	size := w.size.Load()
+	if err := w.file.Truncate(size); err != nil {
+		return err
+	}
+	w.end = size
+	// The next sync, at the latest the one in rotate, has to make the truncation
+	// durable too. Set after it, or a concurrent sync could take the marks and
+	// miss the truncation.
+	w.shrunk.Store(true)
+	w.dirty.Store(true)
+	return nil
+}
+
+// reserve makes the file longer. If that fails, writes merely stay slower.
+func (w *wal) reserve() {
+	if w.full {
+		return
+	}
+	ahead := min(max(w.end, minReserve), maxReserve)
+	if n, err := w.file.WriteAt(zeros[:ahead], w.end); err != nil || n < int(ahead) {
+		// The disk is full. What little there is should go to real data.
+		w.full = true
+		w.end += int64(n)
+		w.trim()
+		return
+	}
+	w.end += ahead
+}
+
+// probe checks that the segment can grow by size bytes, and removes them again.
 func (w *wal) probe(size int) error {
 	var err error
-	for zeros := make([]byte, probeSize); size > 0 && err == nil; size -= len(zeros) {
-		_, err = w.file.Write(zeros[:min(size, len(zeros))])
+	for end := w.end; size > 0 && err == nil; size -= probeSize {
+		var n int
+		n, err = w.file.WriteAt(zeros[:min(size, probeSize)], end)
+		end += int64(n)
 	}
-	undo := w.file.Truncate(w.size.Load())
-	w.dirty.Store(true) // as in append
-	if undo != nil {
+	if undo := w.trim(); undo != nil {
 		return fatalError{fmt.Errorf("rolling back a test of the WAL: %w", undo)}
 	}
+	w.full = w.full && err != nil
 	return err
 }
 
@@ -225,7 +275,11 @@ func (w *wal) syncLocked() error {
 		return nil
 	}
 	w.syncs.Add(1)
-	if err := w.file.Sync(); err != nil {
+	sync := w.file.SyncData
+	if w.shrunk.Swap(false) {
+		sync = w.file.Sync
+	}
+	if err := sync(); err != nil {
 		w.lost = fatalError{fmt.Errorf("sync WAL: %w", err)}
 	}
 	return w.lost
@@ -236,6 +290,11 @@ func (w *wal) syncLocked() error {
 func (w *wal) rotate() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.end > w.size.Load() {
+		if err := w.trim(); err != nil {
+			return fmt.Errorf("finish WAL segment: %w", err)
+		}
+	}
 	if err := w.syncLocked(); err != nil {
 		return err
 	}
@@ -246,8 +305,14 @@ func (w *wal) rotate() error {
 	w.file.Close() // synced; nothing left to lose
 	w.file = f
 	w.num++
-	w.size.Store(walHeaderSize)
+	w.start(walHeaderSize)
 	return nil
+}
+
+// start sets the size of a file that has just been opened.
+func (w *wal) start(size int64) {
+	w.size.Store(size)
+	w.end, w.full = size, false
 }
 
 // readSegment calls fn for each valid record from the start of a segment and
@@ -301,19 +366,24 @@ func readSegment(f io.Reader, size int64, fn func(firstSeq uint64, ops []op) err
 	return valid, nil
 }
 
-// setAsideTail copies the bytes of a segment from offset on to a
-// .corrupt-<nanos> file and then cuts them off, so that appending can resume.
-func setAsideTail(fsys vfs.FS, name string, offset, nanos int64) (saved string, err error) {
+// cutTail removes the bytes of a segment from offset on, so that appending can
+// resume. Zeros at the end are the space that was reserved. Whatever is before
+// them is first copied to a .corrupt-<nanos> file.
+func cutTail(fsys vfs.FS, name string, offset, nanos int64) (damaged int64, saved string, err error) {
 	src, err := fsys.OpenFile(name, os.O_RDWR, 0)
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
 	defer src.Close()
 	info, err := src.Stat()
 	if err != nil {
-		return "", err
+		return 0, "", err
 	}
-	if info.Size() > offset {
+	end, err := trimZeros(src, offset, info.Size())
+	if err != nil {
+		return 0, "", err
+	}
+	if end > offset {
 		var dst vfs.File
 		for {
 			saved = fmt.Sprintf("%s.corrupt-%d", name, nanos)
@@ -324,9 +394,9 @@ func setAsideTail(fsys vfs.FS, name string, offset, nanos int64) (saved string, 
 			nanos++
 		}
 		if err != nil {
-			return "", err
+			return 0, "", err
 		}
-		_, err = io.Copy(dst, io.NewSectionReader(src, offset, info.Size()-offset))
+		_, err = io.Copy(dst, io.NewSectionReader(src, offset, end-offset))
 		if err == nil {
 			err = dst.Sync()
 		}
@@ -335,11 +405,27 @@ func setAsideTail(fsys vfs.FS, name string, offset, nanos int64) (saved string, 
 		}
 		if err != nil {
 			fsys.Remove(saved)
-			return "", err
-		}
-		if err := src.Truncate(offset); err != nil {
-			return "", err
+			return 0, "", err
 		}
 	}
-	return saved, src.Sync()
+	if err := src.Truncate(offset); err != nil {
+		return 0, "", err
+	}
+	return end - offset, saved, src.Sync()
+}
+
+// trimZeros returns the end of what is not zero in a part of a file.
+func trimZeros(f io.ReaderAt, start, end int64) (int64, error) {
+	for buf := make([]byte, 64<<10); end > start; {
+		part := buf[:min(int64(len(buf)), end-start)]
+		if n, err := f.ReadAt(part, end-int64(len(part))); n < len(part) {
+			return 0, err
+		}
+		rest := bytes.TrimRight(part, "\x00")
+		end -= int64(len(part) - len(rest))
+		if len(rest) > 0 {
+			break
+		}
+	}
+	return end, nil
 }

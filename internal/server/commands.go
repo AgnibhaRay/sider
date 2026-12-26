@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -20,6 +19,12 @@ type command struct {
 	flags             string
 	first, last, step int
 	run               func(c *conn, args [][]byte)
+	// Instead of run, for commands that are one operation of the engine: plan fills
+	// in op and returns what turns the result into a reply. If it returns nil it has
+	// left an error in c.buf.
+	plan func(c *conn, args [][]byte, op *engine.Op) replyFunc
+
+	label string // for metrics and events
 }
 
 const (
@@ -36,67 +41,103 @@ var respCommands map[string]*command
 func init() { // not a literal: COMMAND refers to the table
 	respCommands = make(map[string]*command)
 	for _, cmd := range []command{
-		{"auth", -2, "noauth", 0, 0, 0, (*conn).cmdAuth},
-		{"hello", -1, "noauth", 0, 0, 0, (*conn).cmdHello},
-		{"ping", -1, "fast", 0, 0, 0, (*conn).cmdPing},
-		{"echo", 2, "fast", 0, 0, 0, func(c *conn, a [][]byte) { c.buf.bulk(a[1]) }},
-		{"quit", -1, "noauth", 0, 0, 0, func(c *conn, _ [][]byte) { c.buf.simple("OK"); c.quit = true }},
-		{"select", 2, "fast", 0, 0, 0, (*conn).cmdSelect},
-		{"client", -2, "admin", 0, 0, 0, (*conn).cmdClient},
-		{"command", -1, "loading", 0, 0, 0, (*conn).cmdCommand},
-		{"info", -1, "loading", 0, 0, 0, func(c *conn, _ [][]byte) { c.buf.bulkString(c.srv.info()) }},
-		{"dbsize", 1, "readonly", 0, 0, 0, (*conn).cmdDBSize},
-		{"get", 2, "readonly", 1, 1, 1, (*conn).cmdGet},
-		{"set", -3, "write", 1, 1, 1, (*conn).cmdSet},
-		{"setnx", 3, "write", 1, 1, 1, (*conn).cmdSetNX},
-		{"setex", 4, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.setWithTTL(a, "setex", time.Second) }},
-		{"psetex", 4, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.setWithTTL(a, "psetex", time.Millisecond) }},
-		{"mget", -2, "readonly", 1, -1, 1, (*conn).cmdMGet},
-		{"mset", -3, "write", 1, -1, 2, (*conn).cmdMSet},
-		{"del", -2, "write", 1, -1, 1, (*conn).cmdDel},
-		{"unlink", -2, "write", 1, -1, 1, (*conn).cmdDel},
-		{"delifeq", 3, "write", 1, 1, 1, (*conn).cmdDelIfEq},
-		{"exists", -2, "readonly", 1, -1, 1, (*conn).cmdExists},
-		{"expire", -3, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.expire(a, "expire", time.Second, false) }},
-		{"pexpire", -3, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.expire(a, "pexpire", time.Millisecond, false) }},
-		{"expireat", -3, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.expire(a, "expireat", time.Second, true) }},
-		{"pexpireat", -3, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.expire(a, "pexpireat", time.Millisecond, true) }},
-		{"persist", 2, "write", 1, 1, 1, (*conn).cmdPersist},
-		{"ttl", 2, "readonly", 1, 1, 1, func(c *conn, a [][]byte) { c.ttl(a, time.Second) }},
-		{"pttl", 2, "readonly", 1, 1, 1, func(c *conn, a [][]byte) { c.ttl(a, time.Millisecond) }},
-		{"incr", 2, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.incrBy(a[1], 1) }},
-		{"decr", 2, "write", 1, 1, 1, func(c *conn, a [][]byte) { c.incrBy(a[1], -1) }},
-		{"incrby", 3, "write", 1, 1, 1, (*conn).cmdIncrBy},
-		{"decrby", 3, "write", 1, 1, 1, (*conn).cmdDecrBy},
-		{"strlen", 2, "readonly", 1, 1, 1, (*conn).cmdStrlen},
-		{"type", 2, "readonly", 1, 1, 1, (*conn).cmdType},
-		{"keys", 2, "readonly", 0, 0, 0, (*conn).cmdKeys},
-		{"scan", -2, "readonly", 0, 0, 0, (*conn).cmdScan},
-		{"subscribe", -2, "pubsub", 0, 0, 0, (*conn).cmdSubscribe},
-		{"unsubscribe", -1, "pubsub", 0, 0, 0, (*conn).cmdUnsubscribe},
+		{"auth", -2, "noauth", 0, 0, 0, (*conn).cmdAuth, nil, ""},
+		{"hello", -1, "noauth", 0, 0, 0, (*conn).cmdHello, nil, ""},
+		{"ping", -1, "fast", 0, 0, 0, (*conn).cmdPing, nil, ""},
+		{"echo", 2, "fast", 0, 0, 0, func(c *conn, a [][]byte) { c.buf.bulk(a[1]) }, nil, ""},
+		{"quit", -1, "noauth", 0, 0, 0, func(c *conn, _ [][]byte) { c.buf.simple("OK"); c.quit = true }, nil, ""},
+		{"select", 2, "fast", 0, 0, 0, (*conn).cmdSelect, nil, ""},
+		{"client", -2, "admin", 0, 0, 0, (*conn).cmdClient, nil, ""},
+		{"command", -1, "loading", 0, 0, 0, (*conn).cmdCommand, nil, ""},
+		{"info", -1, "loading", 0, 0, 0, func(c *conn, _ [][]byte) { c.buf.bulkString(c.srv.info()) }, nil, ""},
+		{"dbsize", 1, "readonly", 0, 0, 0, (*conn).cmdDBSize, nil, ""},
+		{"get", 2, "readonly", 1, 1, 1, nil, planRead(replyEntry), ""},
+		{"set", -3, "write", 1, 1, 1, nil, (*conn).planSet, ""},
+		{"setnx", 3, "write", 1, 1, 1, nil, func(_ *conn, a [][]byte, op *engine.Op) replyFunc {
+			op.Kind, op.Key, op.Value, op.Set = engine.OpSet, string(a[1]), a[2], engine.SetOptions{NX: true}
+			return replyWasSet
+		}, ""},
+		{"setex", 4, "write", 1, 1, 1, nil, planSetWithTTL("setex", time.Second), ""},
+		{"psetex", 4, "write", 1, 1, 1, nil, planSetWithTTL("psetex", time.Millisecond), ""},
+		{"mget", -2, "readonly", 1, -1, 1, (*conn).cmdMGet, nil, ""},
+		{"mset", -3, "write", 1, -1, 2, nil, (*conn).planMSet, ""},
+		{"del", -2, "write", 1, -1, 1, nil, (*conn).planDel, ""},
+		{"unlink", -2, "write", 1, -1, 1, nil, (*conn).planDel, ""},
+		{"delifeq", 3, "write", 1, 1, 1, nil, func(_ *conn, a [][]byte, op *engine.Op) replyFunc {
+			op.Kind, op.Key, op.Value = engine.OpDeleteIfEqual, string(a[1]), a[2]
+			return replyBool
+		}, ""},
+		{"exists", -2, "readonly", 1, -1, 1, (*conn).cmdExists, nil, ""},
+		{"expire", -3, "write", 1, 1, 1, nil, planExpire("expire", time.Second, false), ""},
+		{"pexpire", -3, "write", 1, 1, 1, nil, planExpire("pexpire", time.Millisecond, false), ""},
+		{"expireat", -3, "write", 1, 1, 1, nil, planExpire("expireat", time.Second, true), ""},
+		{"pexpireat", -3, "write", 1, 1, 1, nil, planExpire("pexpireat", time.Millisecond, true), ""},
+		{"persist", 2, "write", 1, 1, 1, nil, func(_ *conn, a [][]byte, op *engine.Op) replyFunc {
+			op.Kind, op.Key = engine.OpPersist, string(a[1])
+			return replyBool
+		}, ""},
+		{"ttl", 2, "readonly", 1, 1, 1, nil, planRead(replyTTL(time.Second)), ""},
+		{"pttl", 2, "readonly", 1, 1, 1, nil, planRead(replyTTL(time.Millisecond)), ""},
+		{"incr", 2, "write", 1, 1, 1, nil, func(_ *conn, a [][]byte, op *engine.Op) replyFunc { return planIncr(op, a[1], 1) }, ""},
+		{"decr", 2, "write", 1, 1, 1, nil, func(_ *conn, a [][]byte, op *engine.Op) replyFunc { return planIncr(op, a[1], -1) }, ""},
+		{"incrby", 3, "write", 1, 1, 1, nil, (*conn).planIncrBy, ""},
+		{"decrby", 3, "write", 1, 1, 1, nil, (*conn).planDecrBy, ""},
+		{"strlen", 2, "readonly", 1, 1, 1, nil, planRead(replyStrlen), ""},
+		{"type", 2, "readonly", 1, 1, 1, nil, planRead(replyType), ""},
+		{"keys", 2, "readonly", 0, 0, 0, (*conn).cmdKeys, nil, ""},
+		{"scan", -2, "readonly", 0, 0, 0, (*conn).cmdScan, nil, ""},
+		{"subscribe", -2, "pubsub", 0, 0, 0, (*conn).cmdSubscribe, nil, ""},
+		{"unsubscribe", -1, "pubsub", 0, 0, 0, (*conn).cmdUnsubscribe, nil, ""},
 		{"publish", 3, "pubsub", 0, 0, 0, func(c *conn, a [][]byte) {
 			c.buf.integer(int64(c.srv.broker.publish(string(a[1]), string(a[2]))))
-		}},
-		{"clear", 2, "write", 0, 0, 0, (*conn).cmdClear},
-		{"compact", 1, "admin", 0, 0, 0, func(c *conn, _ [][]byte) { c.srv.startCompaction(); c.buf.simple("OK") }},
-		{"backup", -1, "admin", 0, 0, 0, (*conn).cmdBackup},
+		}, nil, ""},
+		{"clear", 2, "write", 0, 0, 0, (*conn).cmdClear, nil, ""},
+		{"compact", 1, "admin", 0, 0, 0, func(c *conn, _ [][]byte) { c.srv.startCompaction(); c.buf.simple("OK") }, nil, ""},
+		{"backup", -1, "admin", 0, 0, 0, (*conn).cmdBackup, nil, ""},
 	} {
+		cmd.label = strings.ToUpper(cmd.name)
 		respCommands[cmd.name] = &cmd
 	}
 }
 
-// execRESP runs one command and leaves the reply in c.buf.
+// execRESP runs one command and sends the reply, unless it can wait for more of
+// the pipeline.
 func (c *conn) execRESP(args [][]byte) {
-	start := time.Now()
-	name := ""
-	if len(args[0]) <= 32 {
-		name = strings.ToLower(string(args[0]))
+	cmd := findCommand(args[0])
+	batched := c.batched(cmd)
+	if !batched {
+		if c.commit(); c.quit {
+			return
+		}
 	}
-	cmd := respCommands[name]
+	// Commands follow each other so closely that the end of one is the start of the
+	// next. The clock is a good part of the cost of a small command.
+	if c.now.IsZero() {
+		c.now = time.Now()
+	}
+	name, key := "unknown", ""
+	if cmd != nil {
+		name = cmd.name
+		if cmd.first == 1 && len(args) > 1 && c.srv.hub.viewers.Load() > 0 {
+			key = string(args[1])
+		}
+	}
+
+	op := &c.op
+	if batched {
+		op = c.batch.next()
+	}
+	*op = engine.Op{}
+	c.buf = c.buf[:0]
+	var reply replyFunc
 	completed := false
 	func() {
-		defer c.srv.recovered("RESP command " + name)
-		c.dispatch(cmd, args)
+		defer c.srv.recovered("RESP command", name)
+		reply = c.dispatch(cmd, args, op)
+		if reply != nil && !batched {
+			op.Entry, op.Err = c.srv.store.View(op.Key)
+			reply(c, op)
+		}
 		completed = true
 	}()
 	if !completed {
@@ -105,20 +146,23 @@ func (c *conn) execRESP(args [][]byte) {
 		c.quit = true
 	}
 
-	status, key := "OK", ""
-	if len(c.buf) > 0 && c.buf[0] == '-' {
-		status = "ERR"
-		if code, _, _ := bytes.Cut(c.buf[1:], []byte(" ")); string(code) != "ERR" {
-			status = "ERR " + string(code)
-		}
+	s := step{reply: reply, cmd: name, key: key, start: c.now}
+	if cmd != nil {
+		s.cmd = cmd.label
 	}
-	if cmd != nil && cmd.first == 1 && len(args) > 1 {
-		key = string(args[1])
+	if !batched {
+		c.now = time.Now()
+		c.finish(&s)
+		return
 	}
-	c.srv.observe(strings.ToUpper(name), c.addr(), key, status, "", time.Since(start))
+	if reply == nil {
+		s.text, *op = bytes.Clone(c.buf), engine.Op{}
+	}
+	c.batch.add(s, args)
 }
 
-func (c *conn) dispatch(cmd *command, args [][]byte) {
+// dispatch runs a command, or returns the reply to op, which is still to be run.
+func (c *conn) dispatch(cmd *command, args [][]byte, op *engine.Op) replyFunc {
 	switch {
 	case cmd == nil:
 		c.unknownCommand(args)
@@ -128,15 +172,33 @@ func (c *conn) dispatch(cmd *command, args [][]byte) {
 		c.buf.fail(errNoAuth)
 	case c.subscribed() && !slices.Contains([]string{"subscribe", "unsubscribe", "ping", "quit"}, cmd.name):
 		c.buf.fail("ERR Can't execute '" + cmd.name + "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context")
+	case cmd.plan != nil:
+		return cmd.plan(c, args, op)
 	default:
 		cmd.run(c, args)
 	}
+	return nil
 }
 
 func (c *conn) subscribed() bool { return c.sub != nil && c.srv.subscriptionCount(c.sub) > 0 }
 
 func (c *conn) wrongArity(name string) {
 	c.buf.fail("ERR wrong number of arguments for '" + name + "' command")
+}
+
+// findCommand returns nil if there is no such command.
+func findCommand(name []byte) *command {
+	var lower [16]byte // longer than any name
+	if len(name) > len(lower) {
+		return nil
+	}
+	for i, ch := range name {
+		if 'A' <= ch && ch <= 'Z' {
+			ch += 'a' - 'A'
+		}
+		lower[i] = ch
+	}
+	return respCommands[string(lower[:len(name)])]
 }
 
 func (c *conn) unknownCommand(args [][]byte) {
@@ -164,10 +226,10 @@ func (c *conn) check(err error) bool {
 	return true
 }
 
-// lookup is Get with missing keys reported as found == false. A real failure has
+// lookup is View with missing keys reported as found == false. A real failure has
 // been replied to when ok is false.
 func (c *conn) lookup(key []byte) (entry engine.Entry, found, ok bool) {
-	entry, err := c.srv.store.Get(string(key))
+	entry, err := c.srv.store.View(string(key))
 	if absent(err) {
 		return engine.Entry{}, false, true
 	}
@@ -314,7 +376,7 @@ func (c *conn) cmdClient(args [][]byte) {
 		}
 	case "info":
 		c.buf.bulkString(fmt.Sprintf("id=%d addr=%s laddr=%s name=%s db=0 resp=2\n",
-			c.id, c.addr(), c.raw.LocalAddr(), c.name))
+			c.id, c.peer, c.raw.LocalAddr(), c.name))
 	case "setname":
 		if name := string(args[2]); validClientName(name) {
 			c.name = name
@@ -393,12 +455,6 @@ func (c *conn) cmdDBSize([][]byte) {
 	}
 }
 
-func (c *conn) cmdGet(args [][]byte) {
-	if entry, found, ok := c.lookup(args[1]); ok {
-		c.bulkOrNull(entry.Value, found)
-	}
-}
-
 func (c *conn) bulkOrNull(value []byte, found bool) {
 	if found {
 		c.buf.bulk(value)
@@ -411,7 +467,7 @@ func (c *conn) cmdMGet(args [][]byte) {
 	start := len(c.buf)
 	c.buf.array(len(args) - 1)
 	for _, key := range args[1:] {
-		entry, err := c.srv.store.Get(string(key))
+		entry, err := c.srv.store.View(string(key))
 		if err != nil && !absent(err) {
 			c.buf = c.buf[:start]
 			c.check(err)
@@ -438,39 +494,6 @@ func (c *conn) cmdExists(args [][]byte) {
 		}
 	}
 	c.buf.integer(n)
-}
-
-func (c *conn) cmdStrlen(args [][]byte) {
-	if entry, _, ok := c.lookup(args[1]); ok {
-		c.buf.integer(int64(len(entry.Value)))
-	}
-}
-
-func (c *conn) cmdType(args [][]byte) {
-	if _, found, ok := c.lookup(args[1]); ok {
-		if found {
-			c.buf.simple("string")
-		} else {
-			c.buf.simple("none")
-		}
-	}
-}
-
-func (c *conn) ttl(args [][]byte, unit time.Duration) {
-	entry, found, ok := c.lookup(args[1])
-	switch {
-	case !ok:
-	case !found:
-		c.buf.integer(-2)
-	case entry.ExpiresAt.IsZero():
-		c.buf.integer(-1)
-	default:
-		left := max(0, time.Until(entry.ExpiresAt).Milliseconds())
-		if unit == time.Second {
-			left = (left + 500) / 1000 // rounded like Redis
-		}
-		c.buf.integer(left)
-	}
 }
 
 func (c *conn) cmdKeys(args [][]byte) {
@@ -577,7 +600,14 @@ func (c *conn) cmdScan(args [][]byte) {
 	}
 }
 
-// Writes.
+// Commands that are one operation of the engine. See pipeline.go for the replies.
+
+func planRead(reply replyFunc) func(*conn, [][]byte, *engine.Op) replyFunc {
+	return func(_ *conn, args [][]byte, op *engine.Op) replyFunc {
+		op.Kind, op.Key = engine.OpGet, string(args[1])
+		return reply
+	}
+}
 
 type setRequest struct {
 	opts engine.SetOptions
@@ -611,7 +641,8 @@ func parseSet(args [][]byte) (req setRequest, problem string) {
 				return req, errSyntax
 			}
 			i++
-			req.opts.IfEqual = &args[i]
+			value := args[i] // args itself does not last until the command is run
+			req.opts.IfEqual = &value
 		case "EX", "PX", "EXAT", "PXAT":
 			if hasExpiry || req.opts.KeepTTL || i+1 == len(args) {
 				return req, errSyntax
@@ -648,159 +679,90 @@ func parseTTL(arg []byte, cmd string, unit time.Duration, absolute bool) (ttl ti
 	return max(at.Sub(now), 1), ""
 }
 
-func (c *conn) cmdSet(args [][]byte) {
+func (c *conn) planSet(args [][]byte, op *engine.Op) replyFunc {
 	req, problem := parseSet(args[3:])
 	if problem != "" {
 		c.buf.fail(problem)
-		return
+		return nil
 	}
+	op.Kind, op.Key, op.Value, op.Set, op.ReturnOld = engine.OpSet, string(args[1]), args[2], req.opts, req.get
 	if req.get {
-		c.setAndGet(string(args[1]), args[2], req.opts)
-		return
+		return replyOldValue
 	}
-	written, err := c.srv.store.Set(string(args[1]), args[2], req.opts)
-	if !c.check(err) {
-		return
-	}
-	if written {
-		c.buf.simple("OK")
-	} else {
-		c.buf.null()
-	}
+	return replyWritten
 }
 
-// setAndGet implements SET ... GET. The engine has no operation that returns the
-// old value, so the write is made conditional on the value just read and retried
-// if it lost a race, which makes the pair atomic.
-func (c *conn) setAndGet(key string, value []byte, opts engine.SetOptions) {
-	for {
-		old, err := c.srv.store.Get(key)
-		found := err == nil
-		if err != nil && !errors.Is(err, engine.ErrNotFound) {
-			c.check(err)
-			return
+func planSetWithTTL(cmd string, unit time.Duration) func(*conn, [][]byte, *engine.Op) replyFunc {
+	return func(c *conn, args [][]byte, op *engine.Op) replyFunc {
+		ttl, problem := parseTTL(args[2], cmd, unit, false)
+		if problem != "" {
+			c.buf.fail(problem)
+			return nil
 		}
-		attempt := engine.SetOptions{TTL: opts.TTL, KeepTTL: opts.KeepTTL}
-		skip := false
-		if found {
-			attempt.IfEqual = &old.Value
-			skip = opts.NX || opts.IfEqual != nil && !bytes.Equal(*opts.IfEqual, old.Value)
-		} else {
-			attempt.NX = true
-			skip = opts.XX || opts.IfEqual != nil
-		}
-		if !skip {
-			written, err := c.srv.store.Set(key, value, attempt)
-			if !c.check(err) {
-				return
-			}
-			if !written {
-				continue
-			}
-		}
-		c.bulkOrNull(old.Value, found)
-		return
+		op.Kind, op.Key, op.Value, op.Set.TTL = engine.OpSet, string(args[1]), args[3], ttl
+		return replyDone
 	}
 }
 
-func (c *conn) cmdSetNX(args [][]byte) {
-	written, err := c.srv.store.Set(string(args[1]), args[2], engine.SetOptions{NX: true})
-	if c.check(err) {
-		c.buf.boolean(written)
-	}
-}
-
-func (c *conn) setWithTTL(args [][]byte, cmd string, unit time.Duration) {
-	ttl, problem := parseTTL(args[2], cmd, unit, false)
-	if problem != "" {
-		c.buf.fail(problem)
-		return
-	}
-	if c.check(c.srv.store.Put(string(args[1]), args[3], ttl)) {
-		c.buf.simple("OK")
-	}
-}
-
-func (c *conn) cmdMSet(args [][]byte) {
+func (c *conn) planMSet(args [][]byte, op *engine.Op) replyFunc {
 	if len(args)%2 == 0 {
 		c.wrongArity("mset")
-		return
+		return nil
 	}
-	pairs := make([]engine.KeyValue, 0, len(args)/2)
+	op.Kind, op.Pairs = engine.OpPutAll, make([]engine.KeyValue, 0, len(args)/2)
 	for i := 1; i < len(args); i += 2 {
-		pairs = append(pairs, engine.KeyValue{Key: string(args[i]), Value: args[i+1]})
+		op.Pairs = append(op.Pairs, engine.KeyValue{Key: string(args[i]), Value: args[i+1]})
 	}
-	if c.check(c.srv.store.PutAll(pairs)) {
-		c.buf.simple("OK")
-	}
+	return replyDone
 }
 
-func (c *conn) cmdDel(args [][]byte) {
-	seen := make(map[string]bool, len(args)-1)
-	keys := make([]string, 0, len(args)-1)
-	for _, arg := range args[1:] {
-		key := string(arg)
+func (c *conn) planDel(args [][]byte, op *engine.Op) replyFunc {
+	op.Kind, op.Keys = engine.OpDelete, make([]string, 0, len(args)-1)
+	for _, key := range args[1:] {
 		// A key that cannot exist must not fail the deletion of the others.
-		if key == "" || len(key) > c.srv.cfg.MaxKeyBytes || seen[key] {
-			continue
+		if len(key) > 0 && len(key) <= c.srv.cfg.MaxKeyBytes {
+			op.Keys = append(op.Keys, string(key))
 		}
-		seen[key] = true
-		keys = append(keys, key)
 	}
-	if len(keys) == 0 {
-		c.buf.integer(0)
-		return
-	}
-	n, err := c.srv.store.Delete(keys...)
-	if c.check(err) {
-		c.buf.integer(int64(n))
+	return replyNumber
+}
+
+func planExpire(cmd string, unit time.Duration, absolute bool) func(*conn, [][]byte, *engine.Op) replyFunc {
+	return func(c *conn, args [][]byte, op *engine.Op) replyFunc {
+		n, ok := parseInt(string(args[2]))
+		if !ok {
+			c.buf.fail(errNotInt)
+			return nil
+		}
+		if len(args) > 3 {
+			c.buf.fail(fmt.Sprintf("ERR Unsupported option %.128s", args[3]))
+			return nil
+		}
+		at, ok := expiresAt(n, unit, absolute, time.Now())
+		if !ok {
+			c.buf.fail("ERR invalid expire time in '" + cmd + "' command")
+			return nil
+		}
+		op.Kind, op.Key, op.At = engine.OpExpire, string(args[1]), at
+		return replyBool
 	}
 }
 
-func (c *conn) cmdDelIfEq(args [][]byte) {
-	deleted, err := c.srv.store.DeleteIfEqual(string(args[1]), args[2])
-	if absent(err) || c.check(err) {
-		c.buf.boolean(deleted)
-	}
+func planIncr(op *engine.Op, key []byte, delta int64) replyFunc {
+	op.Kind, op.Key, op.Delta = engine.OpIncr, string(key), delta
+	return replyNumber
 }
 
-func (c *conn) expire(args [][]byte, cmd string, unit time.Duration, absolute bool) {
-	n, ok := parseInt(string(args[2]))
+func (c *conn) planIncrBy(args [][]byte, op *engine.Op) replyFunc {
+	delta, ok := parseInt(string(args[2]))
 	if !ok {
 		c.buf.fail(errNotInt)
-		return
+		return nil
 	}
-	if len(args) > 3 {
-		c.buf.fail(fmt.Sprintf("ERR Unsupported option %.128s", args[3]))
-		return
-	}
-	at, ok := expiresAt(n, unit, absolute, time.Now())
-	if !ok {
-		c.buf.fail("ERR invalid expire time in '" + cmd + "' command")
-		return
-	}
-	found, err := c.srv.store.Expire(string(args[1]), at)
-	if absent(err) || c.check(err) {
-		c.buf.boolean(found)
-	}
+	return planIncr(op, args[1], delta)
 }
 
-func (c *conn) cmdPersist(args [][]byte) {
-	changed, err := c.srv.store.Persist(string(args[1]))
-	if absent(err) || c.check(err) {
-		c.buf.boolean(changed)
-	}
-}
-
-func (c *conn) cmdIncrBy(args [][]byte) {
-	if delta, ok := parseInt(string(args[2])); ok {
-		c.incrBy(args[1], delta)
-	} else {
-		c.buf.fail(errNotInt)
-	}
-}
-
-func (c *conn) cmdDecrBy(args [][]byte) {
+func (c *conn) planDecrBy(args [][]byte, op *engine.Op) replyFunc {
 	delta, ok := parseInt(string(args[2]))
 	switch {
 	case !ok:
@@ -808,14 +770,9 @@ func (c *conn) cmdDecrBy(args [][]byte) {
 	case delta == -delta && delta != 0: // the smallest int64 has no negation
 		c.buf.fail("ERR decrement would overflow")
 	default:
-		c.incrBy(args[1], -delta)
+		return planIncr(op, args[1], -delta)
 	}
-}
-
-func (c *conn) incrBy(key []byte, delta int64) {
-	if n, err := c.srv.store.IncrBy(string(key), delta); c.check(err) {
-		c.buf.integer(n)
-	}
+	return nil
 }
 
 // cmdClear deletes every key with the prefix; an empty prefix clears everything.

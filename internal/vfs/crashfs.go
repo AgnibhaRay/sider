@@ -621,12 +621,34 @@ func (f *crashFile) Write(p []byte) (int, error) {
 	if f.flag&os.O_APPEND != 0 {
 		f.pos = int64(len(f.node.data))
 	}
-	off := f.fs.tick()
-	f.node.apply(crashDataOp{off: f.pos, data: slices.Clone(p)})
-	if off {
+	n, err := f.writeAt(p, f.pos)
+	f.pos += int64(n)
+	return n, err
+}
+
+func (f *crashFile) WriteAt(p []byte, off int64) (int, error) {
+	defer f.fs.mu.Unlock()
+	if err := f.begin("write"); err != nil {
+		return 0, err
+	}
+	if f.flag&(os.O_WRONLY|os.O_RDWR) == 0 {
+		return 0, f.fail("write", syscall.EBADF)
+	}
+	if off < 0 || f.flag&os.O_APPEND != 0 {
+		return 0, f.fail("write", syscall.EINVAL)
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	return f.writeAt(p, off)
+}
+
+func (f *crashFile) writeAt(p []byte, off int64) (int, error) {
+	crashed := f.fs.tick()
+	f.node.apply(crashDataOp{off: off, data: slices.Clone(p)})
+	if crashed {
 		return 0, f.fail("write", ErrCrashed)
 	}
-	f.pos += int64(len(p))
 	return len(p), nil
 }
 
@@ -646,7 +668,11 @@ func (f *crashFile) Truncate(size int64) error {
 	return nil
 }
 
-func (f *crashFile) Sync() error {
+func (f *crashFile) Sync() error { return f.sync(true) }
+
+func (f *crashFile) SyncData() error { return f.sync(false) }
+
+func (f *crashFile) sync(all bool) error {
 	defer f.fs.mu.Unlock()
 	if err := f.begin("sync"); err != nil {
 		return err
@@ -654,7 +680,11 @@ func (f *crashFile) Sync() error {
 	if f.fs.tick() {
 		return f.fail("sync", ErrCrashed)
 	}
-	for _, op := range f.node.pend {
+	for i, op := range f.node.pend {
+		if !all && !slices.ContainsFunc(f.node.pend[i:], func(op crashDataOp) bool { return op.data != nil }) {
+			f.node.pend = slices.Clone(f.node.pend[i:]) // only truncations
+			return nil
+		}
 		f.node.synced = op.applyTo(f.node.synced)
 	}
 	f.node.pend = nil

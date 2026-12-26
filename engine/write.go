@@ -16,6 +16,7 @@ const (
 	// A leader takes at most this much from the queue per WAL sync.
 	maxGroupBytes    = 4 << 20
 	maxGroupRequests = 4096
+	maxPooledBatch   = 1024 // requests kept for reuse
 
 	// ClearPrefix writes one record per this many keys or key bytes.
 	clearChunkKeys  = 4096
@@ -37,14 +38,18 @@ const (
 	reqExpire
 	reqPersist
 	reqIncr
+	reqGet   // only in a batch: a read that has to see the writes before it
+	reqBatch // of the kinds above
 	// The kinds from here on are run on their own, not as part of a group.
 	reqClear
 	reqRotate
 	reqProbe
 )
 
-// request is one queued write. The leader fills in the results.
+// request is one queued write, or several of one caller. The leader fills in the
+// results.
 type request struct {
+	batch []request // for reqBatch
 	kind  requestKind
 	key   string // or the prefix, for reqClear
 	keys  []string
@@ -53,9 +58,11 @@ type request struct {
 	set   SetOptions
 	at    int64
 	delta int64
+	old   bool // for reqSet: return the previous entry like reqGet
 
 	ok  bool
 	n   int64
+	got *op // what reqGet found, with a copy of the value
 	err error
 
 	wake chan wakeup
@@ -76,12 +83,58 @@ func newRequest(kind requestKind, key string) *request {
 	return r
 }
 
+// release makes r available to newRequest again.
+func (r *request) release() {
+	batch := r.batch
+	clear(batch)
+	if cap(batch) > maxPooledBatch {
+		batch = nil
+	}
+	*r = request{wake: r.wake, batch: batch[:0]}
+	requestPool.Put(r)
+}
+
+// each calls fn for r, or for the requests it consists of.
+func (r *request) each(fn func(*request)) {
+	if r.kind != reqBatch {
+		fn(r)
+		return
+	}
+	for i := range r.batch {
+		fn(&r.batch[i])
+	}
+}
+
+// size is how much r adds to a group.
+func (r *request) size() (requests, bytes int) {
+	r.each(func(r *request) {
+		requests++
+		bytes += len(r.value)
+		for _, p := range r.pairs {
+			bytes += len(p.Value)
+		}
+	})
+	return requests, bytes
+}
+
 // submit runs r and returns its results.
 func (db *DB) submit(r *request) (ok bool, n int64, err error) {
+	defer r.release()
+	if err := db.check(r); err != nil {
+		return false, 0, err
+	}
+	if err := db.run(r); err != nil {
+		return false, 0, err
+	}
+	return r.ok, r.n, r.err
+}
+
+// run queues r and waits until its results are filled in.
+func (db *DB) run(r *request) error {
 	db.qmu.Lock()
 	if db.closed {
 		db.qmu.Unlock()
-		return false, 0, ErrClosed
+		return ErrClosed
 	}
 	db.active.Add(1)
 	defer db.active.Done()
@@ -93,13 +146,14 @@ func (db *DB) submit(r *request) (ok bool, n int64, err error) {
 	if lead || <-r.wake == wakeLead {
 		db.lead()
 	}
-	ok, n, err = r.ok, r.n, r.err
-	if err != nil && r.kind < reqRotate && (errors.Is(err, ErrStorage) || errors.Is(err, ErrReadOnly)) {
-		db.writeFailures.Add(1)
+	if r.kind < reqRotate {
+		r.each(func(r *request) {
+			if r.err != nil && (errors.Is(r.err, ErrStorage) || errors.Is(r.err, ErrReadOnly)) {
+				db.writeFailures.Add(1)
+			}
+		})
 	}
-	*r = request{wake: r.wake}
-	requestPool.Put(r)
-	return ok, n, err
+	return nil
 }
 
 // lead commits a group from the front of the queue, which starts with the
@@ -111,17 +165,16 @@ func (db *DB) lead() {
 		runtime.Gosched()
 	}
 	db.qmu.Lock()
-	n, size := 0, 0
-	for n < len(db.queue) && n < maxGroupRequests && size < maxGroupBytes {
+	n, requests, size := 0, 0, 0
+	for n < len(db.queue) && requests < maxGroupRequests && size < maxGroupBytes {
 		r := db.queue[n]
 		if r.kind >= reqClear && n > 0 {
 			break
 		}
 		n++
-		size += len(r.value)
-		for _, p := range r.pairs {
-			size += len(p.Value)
-		}
+		more, bytes := r.size()
+		requests += more
+		size += bytes
 		if r.kind >= reqClear {
 			break
 		}
@@ -159,7 +212,7 @@ func (db *DB) lead() {
 func (db *DB) commit(group []*request) {
 	fail := func(err error) {
 		for _, r := range group {
-			r.ok, r.n, r.err = false, 0, err
+			r.each(func(r *request) { r.ok, r.n, r.err = false, 0, err })
 		}
 	}
 	if err := db.failure(); err != nil {
@@ -205,38 +258,67 @@ func (db *DB) commit(group []*request) {
 	// overlay. A group of plain puts never looks.
 	db.overlaid = false
 	for _, r := range group {
-		db.overlaid = db.overlaid || r.kind > reqPutAll
+		r.each(func(r *request) { db.overlaid = db.overlaid || r.kind > reqPutAll })
 	}
 	now := db.now()
 	db.buf, db.ops = db.buf[:0], db.ops[:0]
 	for _, r := range group {
-		start := len(db.ops)
-		r.err = db.evaluate(r, now)
-		if r.err == nil && recordSize(db.ops[start:]) > maxRecordSize {
-			r.err = fmt.Errorf("sider: write exceeds %d bytes", maxRecordSize)
-		}
-		if r.err != nil {
-			r.ok, r.n = false, 0
-			db.ops = db.ops[:start]
+		if r.kind != reqBatch {
+			db.encode(r, now)
 			continue
 		}
-		added := db.ops[start:]
-		if len(added) == 0 {
-			continue
-		}
-		db.buf = appendRecord(db.buf, db.lastSeq+1+uint64(start), added)
-		if db.overlaid {
-			for _, o := range added {
-				db.overlay[o.key] = o
+		read := 0
+		for i := range r.batch {
+			one := &r.batch[i]
+			db.encode(one, now)
+			if one.got != nil {
+				read += len(one.got.value)
+			}
+			if read > maxGroupBytes {
+				r.batch = r.batch[:i+1] // Run returns early
+				break
 			}
 		}
 	}
 	if err := db.write(); err != nil {
 		// Even requests that wrote nothing may have been answered from the
 		// effects of ones that failed.
-		fail(err)
+		for _, r := range group {
+			r.each(func(r *request) {
+				if r.err == nil || errors.Is(r.err, ErrNotInteger) || errors.Is(r.err, ErrOverflow) {
+					r.ok, r.n, r.err = false, 0, err
+				} // else it could not be evaluated, and was never part of the write
+			})
+		}
 	}
 	db.resetScratch()
+}
+
+// encode evaluates r and adds a record with its effects to db.buf.
+func (db *DB) encode(r *request, now int64) {
+	if r.err != nil {
+		return // refused before it was queued
+	}
+	start := len(db.ops)
+	r.err = db.evaluate(r, now)
+	if r.err == nil && recordSize(db.ops[start:]) > maxRecordSize {
+		r.err = fmt.Errorf("sider: write exceeds %d bytes", maxRecordSize)
+	}
+	if r.err != nil {
+		r.ok, r.n = false, 0
+		db.ops = db.ops[:start]
+		return
+	}
+	added := db.ops[start:]
+	if len(added) == 0 {
+		return
+	}
+	db.buf = appendRecord(db.buf, db.lastSeq+1+uint64(start), added)
+	if db.overlaid {
+		for _, o := range added {
+			db.overlay[o.key] = o
+		}
+	}
 }
 
 // resetScratch drops references to callers' data, and buffers that an unusually
@@ -381,9 +463,12 @@ func (db *DB) evaluate(r *request, now int64) error {
 		}
 
 	case reqSet:
-		cur, live, err := db.current(r.key, now, r.set.IfEqual != nil)
+		cur, live, err := db.current(r.key, now, r.set.IfEqual != nil || r.old)
 		if err != nil {
 			return err
+		}
+		if r.old && live {
+			r.keep(cur)
 		}
 		if (r.set.NX && live) || (r.set.XX && !live) ||
 			(r.set.IfEqual != nil && !(live && bytes.Equal(cur.value, *r.set.IfEqual))) {
@@ -463,8 +548,24 @@ func (db *DB) evaluate(r *request, now int64) error {
 		}
 		r.n = n + r.delta
 		emit(op{key: r.key, value: strconv.AppendInt(nil, r.n, 10), expires: cur.expires})
+
+	case reqGet:
+		cur, live, err := db.current(r.key, now, true)
+		if err != nil {
+			return err
+		}
+		if live {
+			r.keep(cur)
+		}
 	}
 	return nil
+}
+
+// keep returns o to the caller. The value is copied, because it may belong to the
+// caller of another request.
+func (r *request) keep(o op) {
+	o.value = append(make([]byte, 0, len(o.value)), o.value...)
+	r.got = &o
 }
 
 // newPut treats a negative ttl like a deadline that has already passed.

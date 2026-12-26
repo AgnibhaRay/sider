@@ -52,9 +52,9 @@ func BenchmarkGet(b *testing.B) {
 		names[i] = fmt.Sprintf("key%09d", i)
 		missing[i] = fmt.Sprintf("key%09dx", i)
 	}
-	run := func(name string, flush bool, lookup []string) {
+	run := func(name string, flush bool, lookup []string, cache int64) {
 		b.Run(name, func(b *testing.B) {
-			db := mustOpen(b, Options{Dir: b.TempDir(), Sync: SyncNever, MemtableBytes: 64 << 20})
+			db := mustOpen(b, Options{Dir: b.TempDir(), Sync: SyncNever, MemtableBytes: 64 << 20, CacheBytes: cache})
 			for _, k := range names {
 				if err := db.Put(k, make([]byte, 100), 0); err != nil {
 					b.Fatal(err)
@@ -76,9 +76,11 @@ func BenchmarkGet(b *testing.B) {
 			})
 		})
 	}
-	run("memtable", false, names)
-	run("table", true, names)
-	run("missing", true, missing)
+	run("memtable", false, names, 0)
+	run("table", true, names, 0)
+	run("table-uncached", true, names, -1)
+	run("table-small-cache", true, names, 1<<20)
+	run("missing", true, missing, 0)
 }
 
 func BenchmarkScan100(b *testing.B) {
