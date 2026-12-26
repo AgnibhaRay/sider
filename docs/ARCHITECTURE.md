@@ -91,7 +91,7 @@ A database without an id, which is what a backup is, refuses to open if there ar
 
 * `ReadLog(after)` reads the records of the WAL as they are, from any sequence that is still there, and waits for more. It returns a record only once it is durable to the level of the sync mode. Segments that a reader still needs are kept until it has caught up once, up to a limit (`KeepLog`); apart from that, `KeepLogBytes` says how much of the log outlives its flush. A segment that turns out to be damaged counts as gone.
 * `Apply(records)` writes such records to the WAL of a replica unchanged, so that both have the same sequence numbers. A record that does not follow the last one is refused.
-* `Snapshot(dir)` is a `Checkpoint` together with a reader of the log from exactly that point. It reads the whole copy once to check it.
+* `Snapshot(dir)` is a `Checkpoint` together with a reader of the log from exactly that point. `ReadCheckpoint(dir)` reads its files to send them, and checks each block on the way.
 * `Install(dir)` replaces everything by a checkpoint. The commit is the manifest, as for a flush. Readers see all of the old or all of the new. A failure can leave either, so whoever calls it has to note beforehand that the origin of the data is uncertain.
 * `SetMode`: a `Replica` refuses writes with `ErrReplica`; a `LoadingReplica` refuses reads too, with `ErrLoading`.
 

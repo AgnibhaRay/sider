@@ -311,7 +311,7 @@ func (db *DB) removeSegments() error {
 			break
 		}
 	}
-	gone := db.oldSegments[:n:n]
+	gone := slices.Clone(db.oldSegments[:n])
 	db.mu.Unlock()
 	if len(gone) == 0 {
 		return nil

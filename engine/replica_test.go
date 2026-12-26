@@ -208,25 +208,111 @@ func TestReadDamagedLog(t *testing.T) {
 	}
 }
 
-// A copy that is damaged is not handed out.
-func TestSnapshotIsChecked(t *testing.T) {
+// A checkpoint is read as it is, unless it is damaged, even if that has only just
+// happened.
+func TestReadCheckpoint(t *testing.T) {
 	disk := vfs.NewCrashFS()
 	db := mustOpen(t, Options{Dir: "data", WALPath: "wal", FS: disk, Logger: quiet})
-	for i := range 200 {
-		mustPut(t, db, fmt.Sprintf("k%03d", i), strings.Repeat("v", 500))
+	mustPut(t, db, "a", strings.Repeat("large", 100_000)) // more than one piece
+	for i := range 2000 {
+		mustPut(t, db, fmt.Sprintf("k%04d", i), strings.Repeat("v", 500))
 	}
 	must(t, db.Compact(bg))
-	r, err := db.Snapshot(bg, "good")
+	mustPut(t, db, "small", "table")
+	must(t, db.Checkpoint(bg, "copy"))
+	read := func() (files map[string][]byte, err error) {
+		files, name, left := map[string][]byte{}, "", int64(0)
+		err = db.ReadCheckpoint("copy", func(next string, size int64) error {
+			if left != 0 {
+				t.Errorf("%d bytes of %s are missing", left, name)
+			}
+			name, left = next, size
+			return nil
+		}, func(piece []byte) error {
+			files[name] = append(files[name], piece...)
+			left -= int64(len(piece))
+			return nil
+		})
+		return files, err
+	}
+	files, err := read()
 	must(t, err)
-	r.Close()
-	f, err := disk.OpenFile(tableName("data", db.manifest.tables[0].num), os.O_RDWR, 0)
+	entries, err := disk.ReadDir("copy")
 	must(t, err)
-	_, err = f.WriteAt([]byte("damage"), 50_000)
-	must(t, errors.Join(err, f.Close()))
-	_, err = db.Snapshot(bg, "bad")
-	wantErr(t, err, ErrCorrupt)
-	if n := len(db.readers); n != 0 {
-		t.Errorf("%d readers are left", n)
+	if len(files) != len(entries) || len(files) != 3 {
+		t.Fatalf("%d files were read, there are %d", len(files), len(entries))
+	}
+	for name, got := range files {
+		if want, err := readFileFS(disk, filepath.Join("copy", name)); err != nil || !slices.Equal(got, want) {
+			t.Errorf("%s differs, %v", name, err)
+		}
+	}
+
+	name := filepath.Join("copy", entries[0].Name())
+	if entries[0].Name() == manifestName {
+		name = filepath.Join("copy", entries[1].Name())
+	}
+	size := int64(len(files[filepath.Base(name)]))
+	for _, offset := range []int64{0, 5000, 510_000, size / 2, size - 2000, size - 1} {
+		flip := func() {
+			f, err := disk.OpenFile(name, os.O_RDWR, 0)
+			must(t, err)
+			b := make([]byte, 1)
+			_, err = f.ReadAt(b, offset)
+			must(t, err)
+			b[0] ^= 16
+			_, err = f.WriteAt(b, offset)
+			must(t, errors.Join(err, f.Close()))
+		}
+		flip()
+		if _, err := read(); !errors.Is(err, ErrCorrupt) {
+			t.Errorf("damage at %d of %d: %v", offset, size, err)
+		}
+		flip()
+	}
+	if _, err := read(); err != nil {
+		t.Errorf("repaired: %v", err)
+	}
+}
+
+// Whoever has fallen too far behind can find out before the next record.
+func TestLogReaderCheck(t *testing.T) {
+	db := mustOpen(t, Options{Dir: t.TempDir(), MemtableEntries: 3})
+	must(t, db.KeepLog(0, 2000))
+	r := mustRead(t, db, 0)
+	for i := 0; ; i++ {
+		if i == 100 {
+			t.Fatal("the log is never gone")
+		}
+		if err := r.Check(); err != nil {
+			wantErr(t, err, ErrLogGone)
+			break
+		}
+		mustPut(t, db, fmt.Sprint(i), strings.Repeat("v", 300))
+		must(t, db.Flush(bg))
+	}
+	for err := error(nil); err == nil; {
+		if _, err = r.Next(noWait()); err != nil {
+			wantErr(t, err, ErrLogGone)
+		}
+	}
+	r = mustRead(t, db, lastSeq(db))
+	must(t, r.Check())
+}
+
+// What readers may read never becomes less.
+func TestPublishOnlyForward(t *testing.T) {
+	w := new(wal)
+	w.num = 1
+	w.publish(500)
+	w.publish(400)
+	if end, _ := w.readEnd(); end != (logPosition{1, 500}) {
+		t.Errorf("%+v", end)
+	}
+	w.num = 2
+	w.publish(16)
+	if end, _ := w.readEnd(); end != (logPosition{2, 16}) {
+		t.Errorf("%+v", end)
 	}
 }
 

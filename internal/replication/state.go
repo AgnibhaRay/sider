@@ -121,6 +121,10 @@ func (h history) begin(term, last uint64) history {
 	return kept[max(0, len(kept)-maxHistory):]
 }
 
+// maxTermStep is how far the term of another node may be ahead. More would take that
+// many promotions, so it is a mistake or malice, and could leave no higher ones.
+const maxTermStep = 1 << 20
+
 func (h history) valid() bool {
 	for i, e := range h {
 		if e.ID == "" || i > 0 && (e.Start <= h[i-1].Start || e.Term < h[i-1].Term) {

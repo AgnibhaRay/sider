@@ -44,6 +44,7 @@ type follower struct {
 
 	// Of the goroutine that runs.
 	since    time.Time // following
+	copied   bool      // on this connection
 	recorded time.Time // the last complete that was saved
 
 	mu sync.Mutex
@@ -157,6 +158,11 @@ func (f *follower) run(ctx context.Context) {
 		if was == StateFollowing && time.Since(f.since) > 10*backoff {
 			backoff, reported = minBackoff, ""
 		}
+		longest := f.n.opts.maxBackoff
+		if was == StateCopying || f.copied {
+			longest *= copyBackoff
+		}
+		backoff = min(backoff, longest)
 		if text := err.Error(); text != reported { // not again for every attempt
 			f.n.log.Warn("replication: not connected to the primary; will keep trying", "primary", f.addr, "error", err)
 			reported = text
@@ -166,11 +172,7 @@ func (f *follower) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
-		longest := f.n.opts.maxBackoff
-		if was == StateCopying {
-			longest *= copyBackoff
-		}
-		backoff = min(2*backoff, longest)
+		backoff *= 2
 	}
 }
 
@@ -186,6 +188,7 @@ func (n *Node) dialPrimary(ctx context.Context, addr string) (net.Conn, error) {
 // connect follows the primary until something goes wrong.
 func (f *follower) connect(ctx context.Context) error {
 	n := f.n
+	f.copied = false
 	if err := n.db.Health(); err != nil {
 		return fmt.Errorf("cannot write what the primary would send: %w", err)
 	}
@@ -216,6 +219,9 @@ func (f *follower) connect(ctx context.Context) error {
 	var theirs history
 	if kind != frameHistory || json.Unmarshal(payload, &theirs) != nil || len(theirs) == 0 || !theirs.valid() {
 		return errors.New("the primary did not send its history")
+	}
+	if theirs.term() > st.highestTerm()+maxTermStep {
+		return fmt.Errorf("the term of the primary, %d, makes no sense", theirs.term())
 	}
 	if theirs.term() > st.highestTerm() {
 		err := n.update(func(st *state) error {
@@ -473,9 +479,16 @@ func (f *follower) install(ctx context.Context, dir string, seq uint64, theirs h
 	st, last := n.current(), n.db.Stats().LastSequence
 	if !st.Installing && !theirs.covers(st.History.at(last), last, seq) {
 		// It is not that this replica is behind. It has something the primary does not.
-		kept := filepath.Join(n.opts.Dir, replacedPrefix+time.Now().UTC().Format("20060102-150405.000"))
-		if err := n.db.Checkpoint(ctx, kept); err != nil {
-			n.removeDir(kept) // it has nothing in it that would not be here
+		name := time.Now().UTC().Format("20060102-150405.000")
+		keeping, kept := filepath.Join(n.opts.Dir, keepingPrefix+name), filepath.Join(n.opts.Dir, replacedPrefix+name)
+		err := n.db.Checkpoint(ctx, keeping)
+		if err == nil {
+			if err = n.fs.Rename(keeping, kept); err == nil {
+				err = n.fs.SyncDir(n.opts.Dir)
+			}
+		}
+		if err != nil {
+			n.removeDir(keeping)
 			return fmt.Errorf("keep a copy of what is to be replaced: %w", err)
 		}
 		n.log.Warn("replication: this database has writes that its primary does not have. It is replaced; a copy of it is kept, which you can delete or start a server on",
@@ -505,6 +518,7 @@ func (f *follower) install(ctx context.Context, dir string, seq uint64, theirs h
 	if err != nil {
 		return err
 	}
+	f.copied = true
 	f.set(func(st *PrimaryStatus) { st.Copies++ })
 	return nil
 }

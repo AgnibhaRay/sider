@@ -166,9 +166,13 @@ type logPosition struct {
 	offset  int64
 }
 
-// publish lets readers read up to offset in the current segment.
+// publish lets readers read up to offset in the current segment, if they may not go
+// further already.
 func (w *wal) publish(offset int64) {
 	w.readMu.Lock()
+	if w.readable.segment == w.num {
+		offset = max(offset, w.readable.offset)
+	}
 	w.readable = logPosition{w.num, offset}
 	if w.advanced != nil {
 		close(w.advanced)

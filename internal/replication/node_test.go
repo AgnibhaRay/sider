@@ -257,7 +257,7 @@ func kept(m *member) (dirs []string) {
 		if strings.HasPrefix(e.Name(), replacedPrefix) {
 			dirs = append(dirs, filepath.Join("data", e.Name()))
 		}
-		if e.Name() == incomingDir || strings.HasPrefix(e.Name(), outgoingPrefix) {
+		if e.Name() == incomingDir || strings.HasPrefix(e.Name(), outgoingPrefix) || strings.HasPrefix(e.Name(), keepingPrefix) {
 			m.t.Errorf("%s left %s behind", m.name, e.Name())
 		}
 	}
@@ -884,9 +884,11 @@ func TestPowerFailsWhileReplaced(t *testing.T) {
 			must(t, b.node.Promote())
 			c.write(b, 20)
 			c.write(a, 100)
+			lost, err := dump(a.db)
+			must(t, err)
 
 			a.disk.SetCrashPoint(a.disk.Ops() + 1 + after)
-			err := a.node.Follow(b.addr())
+			err = a.node.Follow(b.addr())
 			eventually(t, "it follows or its power fails", func() bool {
 				finished = !a.disk.Crashed() && err == nil && a.node.Status().Primary.State == StateFollowing
 				return finished || a.disk.Crashed()
@@ -900,6 +902,18 @@ func TestPowerFailsWhileReplaced(t *testing.T) {
 			if a.node.IsReplica() {
 				waitFor(t, b, a)
 				c.contents(a)
+				dirs := kept(a)
+				if len(dirs) == 0 {
+					t.Error("nothing was kept")
+				}
+				for _, dir := range dirs { // whole, however often it took
+					db, err := engine.Open(engine.Options{Dir: dir, WALPath: dir + "/wal", FS: a.disk})
+					must(t, err)
+					if got, err := dump(db); err != nil || !maps.Equal(got, lost) {
+						t.Errorf("%s has %d of %d keys, %v", dir, len(got), len(lost), err)
+					}
+					must(t, db.Close())
+				}
 			} else if err == nil {
 				t.Error("it has forgotten that it follows another")
 			}

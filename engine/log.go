@@ -47,8 +47,7 @@ func (db *DB) ReadLog(after uint64) (*LogReader, error) {
 	return r, nil
 }
 
-// Snapshot is Checkpoint that also returns a reader of everything after it. The copy
-// is read once to check it, because it may be going to replace a good one.
+// Snapshot is Checkpoint that also returns a reader of everything after it.
 func (db *DB) Snapshot(ctx context.Context, dir string) (*LogReader, error) {
 	r, err := db.holdLog()
 	if err != nil {
@@ -57,9 +56,6 @@ func (db *DB) Snapshot(ctx context.Context, dir string) (*LogReader, error) {
 	seq, err := db.checkpoint(ctx, dir)
 	if err == nil {
 		err = r.seek(seq)
-	}
-	if err == nil {
-		err = db.checkTables(ctx, dir)
 	}
 	if err != nil {
 		r.Close()
@@ -230,6 +226,20 @@ func (r *LogReader) Next(ctx context.Context) ([]byte, error) {
 			return nil, ErrClosed
 		}
 	}
+}
+
+// Check returns ErrLogGone if Next will, because what follows is not there any more.
+func (r *LogReader) Check() error {
+	r.db.mu.Lock()
+	defer r.db.mu.Unlock()
+	oldest := r.db.segment.num
+	if len(r.db.oldSegments) > 0 {
+		oldest = r.db.oldSegments[0].num
+	}
+	if r.stale || oldest > r.pos.segment+1 { // the one it reads is open
+		return ErrLogGone
+	}
+	return nil
 }
 
 // giveUp notes that the segment at pos cannot be read. Otherwise ReadLog would find

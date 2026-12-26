@@ -42,7 +42,6 @@ const (
 	frameHeaderSize = 9
 	maxFrame        = 1<<30 + 1<<20 // a record can be 1 GiB
 	maxAckFrame     = 64
-	dataChunk       = 256 << 10
 )
 
 type members struct {

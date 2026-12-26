@@ -252,10 +252,14 @@ func TestPromotionDuringInstall(t *testing.T) {
 	}
 }
 
-// playBriefly is a primary that accepts replicas and hangs up at once. It notes when.
-func playBriefly(dials chan<- time.Time) func(context.Context, string) (net.Conn, error) {
+// playBriefly is a primary that hangs up as soon as a replica follows, or as soon as
+// the copy begins if that is the reply to this connection. It notes when.
+func playBriefly(hungUp chan<- time.Time, reply func(connection int) string) func(context.Context, string) (net.Conn, error) {
+	connection := 0
 	return func(context.Context, string) (net.Conn, error) {
 		ours, theirs := net.Pipe()
+		answer := reply(connection)
+		connection++
 		go func() {
 			defer ours.Close()
 			r := bufio.NewReader(ours)
@@ -263,10 +267,10 @@ func playBriefly(dials chan<- time.Time) func(context.Context, string) (net.Conn
 				return
 			}
 			w := newFrameWriter(ours, time.Second)
-			w.w.WriteString(replyContinue + "\r\n")
+			w.w.WriteString(answer + "\r\n")
 			w.sendJSON(frameHistory, history{{1, "epoch", 0}})
-			newFrameReader(ours, r, time.Second, maxAckFrame).next() // it is following
-			dials <- time.Now()
+			newFrameReader(ours, r, time.Second, maxAckFrame).next()
+			hungUp <- time.Now()
 		}()
 		return theirs, nil
 	}

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"os"
 	"path/filepath"
 	"strconv"
 	"sync/atomic"
@@ -141,9 +140,12 @@ func (n *Node) admit(nc net.Conn, args []string) (*session, error) {
 		n.mu.Lock()
 		twin := n.sessions[h.node]
 		n.mu.Unlock()
-		if twin != nil && twin.hello.addr != h.addr && twin.alive() {
-			return fmt.Errorf("a replica with the same identity is connected from %s, probably because one's data directory is a copy of the other's; "+
+		if twin != nil && twin.alive() {
+			return fmt.Errorf("a replica with the same identity is connected already, from %s. If that goes on, one's data directory is a copy of the other's; "+
 				"delete the file %s in one of them", twin.hello.addr, stateName)
+		}
+		if h.term > st.highestTerm()+maxTermStep {
+			return fmt.Errorf("the term of the replica, %d, makes no sense", h.term)
 		}
 		if len(st.History) == 0 {
 			st.History = st.History.begin(1, 0)
@@ -181,7 +183,7 @@ func (n *Node) admit(nc net.Conn, args []string) (*session, error) {
 	s.ctx, s.cancel = context.WithCancel(n.ctx)
 	n.mu.Lock()
 	if old := n.sessions[h.node]; old != nil {
-		old.cancel() // the replica knows better than we do that it is gone
+		old.cancel() // nothing has been heard of it for a while
 	}
 	n.sessions[h.node] = s
 	n.members++
@@ -330,9 +332,7 @@ func (s *session) sendLog(log *engine.LogReader) error {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
 		case err != nil:
-			if errors.Is(err, engine.ErrLogGone) {
-				err = fmt.Errorf("this replica cannot keep up, or --replica-log-bytes of the primary is too small: %w", err)
-			}
+			err = tooSlow(err)
 			s.w.send(frameError, []byte("the primary cannot send its log: "+err.Error()))
 			return err
 		default:
@@ -410,7 +410,7 @@ func (s *session) sendSnapshot() (*engine.LogReader, error) {
 	}
 	err := pingErr
 	if err == nil {
-		err = s.sendFiles(dir, got.log.Sequence())
+		err = s.sendFiles(dir, got.log)
 	}
 	if err != nil {
 		got.log.Close()
@@ -419,53 +419,42 @@ func (s *session) sendSnapshot() (*engine.LogReader, error) {
 	return got.log, nil
 }
 
-// sendFiles sends the checkpoint in dir, which ends at seq.
-func (s *session) sendFiles(dir string, seq uint64) error {
+// sendFiles sends the checkpoint in dir, which ends where log begins.
+func (s *session) sendFiles(dir string, log *engine.LogReader) error {
+	n, seq := s.n, log.Sequence()
 	s.base.Store(max(1, seq))
-	entries, err := s.n.fs.ReadDir(dir)
-	if err != nil {
-		return err
-	}
 	start, total := time.Now(), int64(0)
-	for _, e := range entries {
-		size, err := s.sendFile(filepath.Join(dir, e.Name()))
-		if err != nil {
-			return err
-		}
+	var sendErr error // the connection is of no use after this
+	err := n.db.ReadCheckpoint(dir, func(name string, size int64) error {
 		total += size
+		sendErr = s.w.sendJSON(frameFile, fileHeader{name, size})
+		return sendErr
+	}, func(piece []byte) error {
+		if err := log.Check(); err != nil { // the rest would be for nothing
+			return tooSlow(err)
+		}
+		sendErr = s.w.send(frameData, piece)
+		return sendErr
+	})
+	if err != nil {
+		if sendErr == nil {
+			n.log.Error("replication: cannot make a copy for a replica", "replica", s.hello.name, "error", err)
+			s.w.send(frameError, []byte("the primary cannot make a copy: "+err.Error()))
+		}
+		return err
 	}
 	if err := s.w.sendNumber(frameEnd, seq); err != nil {
 		return err
 	}
-	s.n.log.Info("replication: sent a copy of everything", "replica", s.hello.name, "node", s.hello.node, "bytes", total, "sequence", seq, "took", time.Since(start))
+	n.log.Info("replication: sent a copy of everything", "replica", s.hello.name, "node", s.hello.node, "bytes", total, "sequence", seq, "took", time.Since(start))
 	return nil
 }
 
-func (s *session) sendFile(name string) (size int64, err error) {
-	f, err := s.n.fs.OpenFile(name, os.O_RDONLY, 0)
-	if err != nil {
-		return 0, err
+func tooSlow(err error) error {
+	if errors.Is(err, engine.ErrLogGone) {
+		return fmt.Errorf("this replica cannot keep up, or --replica-log-bytes of the primary is too small: %w", err)
 	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return 0, err
-	}
-	if err := s.w.sendJSON(frameFile, fileHeader{filepath.Base(name), info.Size()}); err != nil {
-		return 0, err
-	}
-	buf := make([]byte, dataChunk)
-	for left := info.Size(); left > 0; {
-		part := buf[:min(left, dataChunk)]
-		if _, err := io.ReadFull(f, part); err != nil {
-			return 0, fmt.Errorf("read %s: %w", name, err)
-		}
-		if err := s.w.send(frameData, part); err != nil {
-			return 0, err
-		}
-		left -= int64(len(part))
-	}
-	return info.Size(), nil
+	return err
 }
 
 // Wait returns once want replicas have everything up to seq, or ctx is done, with
@@ -511,8 +500,21 @@ func (n *Node) Drain() {
 		}
 	}
 	n.mu.Unlock()
-	if have := n.Wait(ctx, last, following); have < following {
-		n.log.Warn("replication: stopping before all replicas have everything", "replicas", following, "complete", have)
+	n.Wait(ctx, last, following)
+	complete, incomplete := []string{}, []string{}
+	if st := n.Status(); st.Primary == nil {
+		for _, r := range st.Replicas {
+			if r.Behind == 0 && r.State != StateCopying {
+				complete = append(complete, r.Name)
+			} else {
+				incomplete = append(incomplete, r.Name)
+			}
+		}
+	}
+	if len(incomplete) > 0 {
+		n.log.Warn("replication: stopping before all replicas have everything", "complete", complete, "incomplete", incomplete)
+	} else if len(complete) > 0 {
+		n.log.Info("replication: all replicas have everything", "complete", complete)
 	}
 	n.changing.Lock()
 	defer n.changing.Unlock()

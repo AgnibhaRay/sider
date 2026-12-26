@@ -190,7 +190,7 @@ Each flag can also be set as an environment variable; the flag wins.
 | `--replica-of` | `SIDER_REPLICA_OF` | | `host:port` of the primary to follow. This server is then a read-only replica |
 | `--advertise` | `SIDER_ADVERTISE` | as seen by the primary | `host:port` at which clients reach this replica, for the record |
 | `--primary-tls`, `--primary-tls-ca` | `SIDER_PRIMARY_TLS`, `SIDER_PRIMARY_TLS_CA` | | Connect to the primary with TLS; a PEM file with authorities to trust |
-| `--replica-log-bytes` | `SIDER_REPLICA_LOG_BYTES` | `268435456` | Log to keep for replicas that are away, once there are any. Up to four times as much while one gets its first copy |
+| `--replica-log-bytes` | `SIDER_REPLICA_LOG_BYTES` | `268435456` | Log to keep for replicas that are away, once there are any. Up to four times as much while one gets a copy or catches up |
 | `--replication` | `SIDER_REPLICATION` | `true` | `false` refuses replicas and `REPLICAOF` |
 | `--log-format` | `SIDER_LOG_FORMAT` | `text` | or `json` |
 

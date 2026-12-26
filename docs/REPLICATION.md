@@ -43,7 +43,7 @@ The connection between the servers carries the token and all data. Use a private
 * **Data is not mixed.** Each run of a primary has an identity, which is recorded with the position. A replica continues from the log only if everything it has is part of the primary's history. Otherwise it gets a new copy.
 * **Nothing is thrown away without a trace.** If a server that is to follow another has writes which that one lacks, a copy of its data is kept in `<data-dir>/replaced-<time>` before it is replaced, with a line in the log. It is an ordinary database: start a server on a copy of it to see what was in there, and delete it when you are done. Sider never deletes it.
 * **Being away is cheap.** The primary keeps up to `--replica-log-bytes` (256 MiB) of its log for replicas that are away. One that returns within that continues where it was; one that missed more gets a new copy. While a copy is on its way, and until the replica has caught up after it, the log may take four times as much. A replica that is too slow even for that is given up, so that it does not fill the disk of the primary: it starts over, and says so in its status. Raise `--replica-log-bytes` on the primary if that happens, for example with a lot of data, many writes and a slow connection.
-* **Damage does not spread.** The primary reads a copy and checks all of it before it sends it. If a block is damaged, both sides report it, and the replica keeps what it has.
+* **Damage does not spread.** Every block of a copy is checked as it is sent. If one is damaged on the disk of the primary, both sides report it, and the replica keeps what it has.
 
 And what to know:
 
@@ -66,7 +66,7 @@ And what to know:
 
 When the old primary comes back, start it with `--replica-of db2:4000`. If it had writes that nobody else got, they end up in `replaced-<time>`.
 
-For a planned switch, stop the primary first, with SIGTERM. Once its clients are gone it waits up to five seconds for the connected replicas to receive everything. Nothing is lost then, unless its log has the line `stopping before all replicas have everything`. Then continue with step 2.
+For a planned switch, stop the primary first, with SIGTERM. Once its clients are gone it waits up to five seconds for the connected replicas to receive everything. The last lines of its log say which replicas are `complete`. Promote one of those, and nothing is lost. Then continue with step 4.
 
 ### The flag and the command
 
@@ -111,6 +111,6 @@ A replica connects to the client port, authenticates like a client, and sends `R
 
 If the replica's position is part of the history and the log still goes back that far, the answer is `+CONTINUE`. Otherwise it is `+SNAPSHOT`, and a checkpoint is sent, file by file. The replica puts it in place of its own tables in one step, and only then records the new history. If that is interrupted, it has no position and asks for another copy.
 
-After that come the records of the log, exactly as the primary wrote them, as soon as they are on its disk. The replica checks them, writes them to its own log, syncs it according to its own `--sync`, applies them and confirms the last sequence. Every second both sides say that they are still there. After 30 seconds of silence the connection counts as broken and the replica connects again, for as long as it takes. It waits longer each time it fails, up to about ten seconds, or a minute if it is the copy that fails. While its own disk refuses writes it does not try.
+After that come the records of the log, exactly as the primary wrote them, as soon as they are on its disk. The replica checks them, writes them to its own log, syncs it according to its own `--sync`, applies them and confirms the last sequence. Every second both sides say that they are still there. After 30 seconds of silence the connection counts as broken and the replica connects again, for as long as it takes. It waits longer each time it fails, up to 15 seconds, or 90 if it is the copy that fails. While its own disk refuses writes it does not try.
 
 `internal/replication` is tested with three servers on simulated disks that crash, lose power and connections, and replace each other at random, while every state of every server is compared with what the primary had at that point.

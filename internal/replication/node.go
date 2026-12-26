@@ -27,6 +27,7 @@ const (
 	incomingDir    = "incoming"
 	outgoingPrefix = "outgoing-"
 	replacedPrefix = "replaced-"
+	keepingPrefix  = "keeping-" // to be a replaced- once it is complete
 )
 
 // Options configures Open. DB and Dir are required.
@@ -117,6 +118,7 @@ func (n *Node) start() error {
 	if err != nil {
 		return err
 	}
+	n.setState(saved)
 	n.removeLeftovers()
 	configured, st := n.opts.Primary, saved
 	if st == nil {
@@ -141,7 +143,7 @@ func (n *Node) start() error {
 				return err
 			}
 		} else if configured != "" && st.Primary == "" {
-			st.Own = true
+			st.Own, st.Complete = true, time.Now().UTC()
 		}
 		st.Configured, st.Primary = configured, configured
 	}
@@ -158,7 +160,6 @@ func (n *Node) start() error {
 		if err != nil && saved != nil && saved.Primary == "" {
 			// Better to be read than not to start at all, for example on a full disk.
 			n.db.SetReadOnly(fmt.Errorf("replication: %w; start it again once that works", err))
-			n.setState(saved)
 			return nil
 		}
 		return err
@@ -248,7 +249,7 @@ func (n *Node) removeLeftovers() {
 		return
 	}
 	for _, e := range entries {
-		if e.Name() == incomingDir || strings.HasPrefix(e.Name(), outgoingPrefix) {
+		if e.Name() == incomingDir || strings.HasPrefix(e.Name(), outgoingPrefix) || strings.HasPrefix(e.Name(), keepingPrefix) {
 			n.removeDir(filepath.Join(n.opts.Dir, e.Name()))
 		}
 	}
