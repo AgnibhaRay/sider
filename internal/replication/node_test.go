@@ -323,6 +323,7 @@ func TestPrimaryRemembersReplicas(t *testing.T) {
 	a, b := group(t)
 	a.put("k", "1")
 	waitFor(t, a, b)
+	a.node.Wait(bg, 1, 1) // until it has told
 	node := b.node.Status().Node
 	b.stop()
 	eventually(t, "it is offline", func() bool { return a.node.Status().Replicas[0].State == StateOffline })

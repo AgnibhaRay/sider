@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -203,6 +204,7 @@ func TestStartWithoutSaving(t *testing.T) {
 				a, b := group(t)
 				a.put("k", "1")
 				waitFor(t, a, b)
+				eventually(t, "the replica knows the others", func() bool { return len(b.node.Status().Replicas) == 1 })
 				m := b
 				switch role {
 				case "primary":
@@ -575,7 +577,9 @@ func TestDrainTellsWhoLacksSomething(t *testing.T) {
 	waitFor(t, a, b)
 	waitFor(t, a, c)
 	c.stop()
-	eventually(t, "c is gone", func() bool { return a.node.Status().Replicas[1].State == StateOffline })
+	eventually(t, "c is gone", func() bool {
+		return slices.ContainsFunc(a.node.Status().Replicas, func(r ReplicaStatus) bool { return r.Name == "c" && r.State == StateOffline })
+	})
 	a.put("k", "2")
 	a.node.Drain()
 	if log := a.logs.String(); !strings.Contains(log, "complete=[b] incomplete=[c]") {
