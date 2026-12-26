@@ -54,7 +54,8 @@ const WRITE_PATH = [
 ];
 
 const LIMITS = [
-  { title: "One machine.", body: "There is no replication, clustering or failover. If you lose the machine, you lose everything since the last backup you copied elsewhere." },
+  { title: "No automatic failover.", body: "Replicas can take over since 2.3, but a person has to say so. They follow a moment behind, so losing the primary can lose its last few milliseconds. Without replicas you lose everything since the last backup you copied elsewhere." },
+  { title: "No sharding.", body: "One server takes all writes, and every replica holds all of the data." },
   { title: "Strings only.", body: "No lists, hashes, sets, streams, scripts or MULTI." },
   { title: "No eviction.", body: "Old keys are not dropped when memory or disk runs low. Set a TTL on what should go away." },
   { title: "Pub/sub is at most once.", body: "A subscriber that disconnects or falls too far behind misses messages." },
@@ -84,7 +85,7 @@ export function ReleasePage() {
           ))}
         </nav>
         <a href="#get-started" className={styles.button}>
-          Get Sider 2.2
+          Get Sider
         </a>
       </header>
 
@@ -131,9 +132,27 @@ export function ReleasePage() {
             Prometheus metrics, TLS, a Go client and an engine you can embed in your own program.
           </p>
 
+          <h2 id="new-in-2-3">New in 2.3</h2>
+          <p>
+            <time dateTime="2026-12-26">December 26, 2026</time>. Sider 2.3 adds two things that 2.2 lacked.
+          </p>
+          <ul className={styles.list}>
+            <li>
+              <strong>It runs on several machines.</strong> Start more servers with <code>--replica-of</code>. They keep
+              a full copy, serve reads and can take over when you tell them to. The primary keeps a record of every
+              machine that ever connected and how far behind it is.{" "}
+              <a href={`${REPO_URL}/blob/main/docs/REPLICATION.md`}>How it works and what it promises</a>.
+            </li>
+            <li>
+              <strong>One connection can write as fast as many.</strong> Writes in a pipeline now share a sync. In our
+              test on Linux, one client with 50 writes in flight went from 2,500 to 200,000 a second, each one synced
+              before its reply.
+            </li>
+          </ul>
+
           <h2 id="performance">Performance</h2>
           <p>
-            We measured Sider against Redis with the same durability on both sides. The difference is largest under mixed
+            We measured Sider 2.2 against Redis with the same durability on both sides. The difference is largest under mixed
             traffic with every write synced. Reads in Sider do not wait for the disk, so it completed{" "}
             <strong>{mixedRatio()} times as many operations</strong>.
           </p>

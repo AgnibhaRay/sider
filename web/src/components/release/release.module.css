@@ -248,7 +248,8 @@
   font-size: 21px;
   font-weight: 600;
 }
-.article p a {
+.article p a,
+.list a {
   text-decoration: underline;
   text-decoration-color: var(--clay);
   text-decoration-thickness: 2px;
@@ -259,6 +260,7 @@
   background: var(--oat);
   padding: 0.15em 0.4em;
   border-radius: 5px;
+  white-space: nowrap;
 }
 .list {
   display: grid;
