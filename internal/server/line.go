@@ -183,6 +183,22 @@ func (s *Server) runLine(session *lineSession, cmd, line string) lineResult {
 		s.startCompaction()
 		return lineResult{reply: "OK Compact Started"}
 
+	case "REPLICAOF":
+		if len(parts) < 3 {
+			return lineError("Usage: REPLICAOF <host> <port>, or REPLICAOF NO ONE")
+		}
+		if s.cfg.Replication == nil {
+			return lineError(strings.TrimPrefix(errReplicationOff, "ERR "))
+		}
+		addr, ok := parseReplicaOf(parts[1], parts[2])
+		if !ok {
+			return lineError("invalid port")
+		}
+		if err := s.changeRole(addr); err != nil {
+			return lineError(replicationText(err))
+		}
+		return lineResult{reply: "OK"}
+
 	case "INFO":
 		return lineResult{reply: s.info()}
 

@@ -37,6 +37,9 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("GET /api/monitor", s.private(s.handleEvents)) // name used by the web console
 	mux.Handle("GET /ws/monitor", s.private(s.handleWebSocket))
 	mux.Handle("POST /api/backup", s.private(s.handleBackup))
+	mux.Handle("GET /api/replication", s.private(s.handleReplication))
+	mux.Handle("POST /api/replication/role", s.private(s.handleRole))
+	mux.Handle("POST /api/replication/forget", s.private(s.handleForget))
 	mux.HandleFunc("POST /api/exec", s.handleExec) // checks the token itself
 	return s.browserPolicy(mux)
 }
@@ -138,7 +141,11 @@ func (s *Server) handleReady(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "error": errShuttingDown.Error()})
 		return
 	}
-	if err := s.store.Health(); err != nil {
+	err := s.store.Health()
+	if err == nil {
+		err = s.loaded()
+	}
+	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable", "error": s.errText(err)})
 		return
 	}
@@ -159,6 +166,7 @@ func (s *Server) handleStats(w http.ResponseWriter, _ *http.Request) {
 		"flushes":             st.Flushes,
 		"flush_failures":      st.FlushFailures,
 		"compactions":         st.Compactions,
+		"role":                s.replicationStatus().Role,
 	}
 	for _, f := range s.statFields(st) {
 		out[f.name] = f.value
@@ -212,6 +220,10 @@ scan:
 		// Values are fetched one by one so that a page of large values never has
 		// to fit in memory.
 		page, next, err := s.store.Scan(engine.ScanOptions{After: after, Limit: 1000, KeysOnly: true})
+		if errors.Is(err, engine.ErrLoading) {
+			writeError(w, http.StatusServiceUnavailable, s.errText(err))
+			return
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, s.errText(err))
 			return
@@ -328,7 +340,7 @@ func (s *Server) handleBackup(w http.ResponseWriter, r *http.Request) {
 		status = http.StatusBadRequest
 	case errors.Is(err, errBackupExists), errors.Is(err, errBackupRunning):
 		status = http.StatusConflict
-	case errors.Is(err, errShuttingDown):
+	case errors.Is(err, errShuttingDown), errors.Is(err, engine.ErrLoading):
 		status = http.StatusServiceUnavailable
 	}
 	writeError(w, status, s.errText(err))

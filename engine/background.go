@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -132,7 +134,7 @@ func (db *DB) flushLoop() {
 		}
 		db.awaitCompaction()
 		err := db.flushMemtable(imm[0])
-		if err == nil {
+		if err == nil || errors.Is(err, errSuperseded) {
 			backoff = minFlushBackoff
 			kick(db.compactKick)
 			continue
@@ -170,7 +172,7 @@ func (db *DB) flushMemtable(m *memtable) error {
 		return err
 	}
 	db.flushes.Add(1)
-	db.removeSegments(m.nextSegment)
+	db.removeSegments()
 	return nil
 }
 
@@ -182,13 +184,27 @@ type tableChange struct {
 	flushed *memtable
 }
 
+// errSuperseded means that Install has replaced what a change was made from.
+var errSuperseded = errors.New("sider: the data has been replaced")
+
 // install commits a change: durably in the manifest first, then in memory.
 // On failure it disposes of change.add.
 func (db *DB) install(change tableChange) error {
 	db.manifestMu.Lock()
 	defer db.manifestMu.Unlock()
 
-	cur := db.state.Load().tables.tables // only replaced under manifestMu
+	// Only the active memtable, and what is appended to imm, can change without
+	// manifestMu.
+	st := db.state.Load()
+	cur := st.tables.tables
+	if change.flushed != nil && (len(st.imm) == 0 || st.imm[0] != change.flushed) ||
+		len(change.remove) > 0 && !slices.Contains(cur, change.remove[0]) {
+		if change.add != nil {
+			change.add.f.Close()
+			db.fs.Remove(tableName(db.opts.Dir, change.add.num))
+		}
+		return errSuperseded
+	}
 	next := make([]*table, 0, len(cur)+1)
 	for _, t := range cur {
 		if len(change.remove) > 0 && t == change.remove[0] && change.add != nil {
@@ -233,13 +249,14 @@ func (db *DB) install(change tableChange) error {
 		t.obsolete.Store(true)
 	}
 	db.mu.Lock()
-	st := db.state.Load()
-	imm := st.imm
+	st = db.state.Load()
+	now := *st
+	now.tables = set
 	if change.flushed != nil {
-		imm = append([]*memtable(nil), imm[1:]...)
+		now.imm = append([]*memtable(nil), st.imm[1:]...)
 		db.flushErr = nil
 	}
-	db.state.Store(&readState{mem: st.mem, imm: imm, tables: set})
+	db.state.Store(&now)
 	db.manifest = m
 	db.garbage = append(db.garbage, db.disowned...)
 	db.disowned = nil
@@ -265,35 +282,62 @@ func (db *DB) newFileNumber() uint64 {
 	return n
 }
 
-// removeSegments deletes WAL segments below first, which the durable manifest
-// no longer needs. Failures leave them for next time.
-func (db *DB) removeSegments(first uint64) {
+// removeSegments deletes the WAL segments that nobody needs any more: neither the
+// durable manifest nor a reader that holds on to them, nor are they among the
+// newest that are to be kept. Failures leave them for next time.
+func (db *DB) removeSegments() error {
+	db.removeMu.Lock()
+	defer db.removeMu.Unlock()
 	db.mu.Lock()
-	var gone []segment
-	for _, s := range db.oldSegments {
-		if s.num < first {
-			gone = append(gone, s)
+	n := 0
+	for n < len(db.oldSegments) && db.oldSegments[n].num < db.manifest.walSegment {
+		n++
+	}
+	held := uint64(math.MaxUint64)
+	for r := range db.readers {
+		held = min(held, r.held)
+	}
+	kept := int64(0)
+	for ; n > 0; n-- {
+		s := db.oldSegments[n-1]
+		limit := db.keepLog
+		if s.num >= held {
+			limit = max(limit, db.holdLimit)
+			if db.holdLimit <= 0 {
+				limit = math.MaxInt64
+			}
+		}
+		if kept += s.size; s.unreadable || kept > limit {
+			break
 		}
 	}
+	gone := slices.Clone(db.oldSegments[:n])
 	db.mu.Unlock()
+	if len(gone) == 0 {
+		return nil
+	}
+	var failed error
 	removed := 0
 	for _, s := range gone {
 		name := segmentName(db.opts.WALPath, s.num)
 		if err := db.fs.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			db.log.Warn("sider: could not remove old WAL segment", "path", name, "err", err)
+			failed = err
 			break
 		}
 		removed++
 	}
 	if removed == 0 {
-		return
+		return failed
 	}
 	if err := db.fs.SyncDir(filepath.Dir(db.opts.WALPath)); err != nil {
 		db.log.Warn("sider: could not sync WAL directory", "err", err)
+		failed = err
 	}
 	db.mu.Lock()
 	db.oldSegments = append([]segment(nil), db.oldSegments[removed:]...)
 	db.mu.Unlock()
+	return failed
 }
 
 // collectGarbage deletes the files of replaced tables nobody reads any more.

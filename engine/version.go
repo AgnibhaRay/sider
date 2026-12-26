@@ -59,9 +59,11 @@ func (db *DB) unref(s *tableSet) {
 // into a later memtable are missing altogether, and newer entries in this one
 // are skipped by their sequence.
 type readState struct {
-	mem    *memtable
-	imm    []*memtable // waiting to be flushed, oldest first
-	tables *tableSet
+	mem     *memtable
+	imm     []*memtable // waiting to be flushed, oldest first
+	tables  *tableSet
+	visible *atomic.Uint64 // shared by all states until Install replaces everything
+	loading bool           // see LoadingReplica
 }
 
 // snapshot is a consistent view of the database. release must be called.
@@ -77,7 +79,7 @@ func (db *DB) snapshot() (snapshot, error) {
 		if st == nil {
 			return snapshot{}, ErrClosed
 		}
-		seq := db.visible.Load()
+		seq := st.visible.Load()
 		if st.tables.tryRef() {
 			return snapshot{db, st, seq}, nil
 		}
@@ -117,7 +119,10 @@ func (db *DB) lookup(key string, wantValue bool) (r record, tier string, found b
 		if st == nil {
 			return r, "", false, ErrClosed
 		}
-		seq := db.visible.Load()
+		if st.loading {
+			return r, "", false, ErrLoading
+		}
+		seq := st.visible.Load()
 		n := st.mem.get(key, seq)
 		for i := len(st.imm) - 1; n == nil && i >= 0; i-- {
 			n = st.imm[i].get(key, seq)

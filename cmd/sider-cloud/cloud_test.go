@@ -778,11 +778,14 @@ func TestConcurrentUse(t *testing.T) {
 
 func TestChildEnvironment(t *testing.T) {
 	t.Setenv("SIDER_BACKUP_DIR", "/shared")
+	t.Setenv("SIDER_REPLICA_OF", "outer:1")
+	t.Setenv("SIDER_REPLICATION", "true")
+	t.Setenv("SIDER_ADVERTISE", "outer:2")
 	t.Setenv("SIDER_AUTH_TOKEN", "outer")
 	t.Setenv("SIDER_LOG_FORMAT", "json")
 	env := strings.Join(childEnv("inner"), "\n") + "\n"
 	for want, present := range map[string]bool{
-		"SIDER_AUTH_TOKEN=inner\n": true, "SIDER_LOG_FORMAT=json\n": true,
+		"SIDER_AUTH_TOKEN=inner\n": true, "SIDER_LOG_FORMAT=json\n": true, "SIDER_REPLICATION=false\n": true, "SIDER_REPLICATION=true": false,
 		"outer": false, "SIDER_BACKUP_DIR": false, "SIDER_CLOUD_": false,
 	} {
 		if strings.Contains(env, want) != present {

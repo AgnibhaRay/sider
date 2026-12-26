@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -159,6 +160,13 @@ func (s *Server) writeMetrics(out io.Writer) error {
 		gauge("backup_last_success_timestamp_seconds", "Unix time of the last successful backup; 0 if none since the server started.", b.lastSuccess.Load())
 		counter("backup_failures_total", "Failed backups.", b.failures.Load())
 	}
+
+	s.replicationMetrics(gauge, counter, func(kind, name, help string, values map[string]any) {
+		fmt.Fprintf(w, "# HELP sider_%s %s\n# TYPE sider_%s %s\n", name, help, name, kind)
+		for _, labels := range slices.Sorted(maps.Keys(values)) {
+			fmt.Fprintf(w, "sider_%s%s %v\n", name, labels, values[labels])
+		}
+	})
 
 	channels, subscriptions := s.broker.counts()
 	gauge("connected_clients", "Open TCP connections.", st.clients.Load())

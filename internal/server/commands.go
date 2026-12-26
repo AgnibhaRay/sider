@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"slices"
 	"strconv"
@@ -49,7 +50,9 @@ func init() { // not a literal: COMMAND refers to the table
 		{"select", 2, "fast", 0, 0, 0, (*conn).cmdSelect, nil, ""},
 		{"client", -2, "admin", 0, 0, 0, (*conn).cmdClient, nil, ""},
 		{"command", -1, "loading", 0, 0, 0, (*conn).cmdCommand, nil, ""},
-		{"info", -1, "loading", 0, 0, 0, func(c *conn, _ [][]byte) { c.buf.bulkString(c.srv.info()) }, nil, ""},
+		{"info", -1, "loading", 0, 0, 0, func(c *conn, _ [][]byte) {
+			c.buf.bulkString(c.srv.info() + "\r\n" + c.srv.replicationInfo())
+		}, nil, ""},
 		{"dbsize", 1, "readonly", 0, 0, 0, (*conn).cmdDBSize, nil, ""},
 		{"get", 2, "readonly", 1, 1, 1, nil, planRead(replyEntry), ""},
 		{"set", -3, "write", 1, 1, 1, nil, (*conn).planSet, ""},
@@ -94,6 +97,12 @@ func init() { // not a literal: COMMAND refers to the table
 		{"clear", 2, "write", 0, 0, 0, (*conn).cmdClear, nil, ""},
 		{"compact", 1, "admin", 0, 0, 0, func(c *conn, _ [][]byte) { c.srv.startCompaction(); c.buf.simple("OK") }, nil, ""},
 		{"backup", -1, "admin", 0, 0, 0, (*conn).cmdBackup, nil, ""},
+		{"replicaof", 3, "admin", 0, 0, 0, (*conn).cmdReplicaOf, nil, ""},
+		{"slaveof", 3, "admin", 0, 0, 0, (*conn).cmdReplicaOf, nil, ""},
+		{"role", 1, "fast", 0, 0, 0, (*conn).cmdRole, nil, ""},
+		{"wait", 3, "blocking", 0, 0, 0, (*conn).cmdWait, nil, ""},
+		{"replication", -2, "admin", 0, 0, 0, (*conn).cmdReplication, nil, ""},
+		{"replicate", -2, "admin", 0, 0, 0, (*conn).cmdReplicate, nil, ""}, // sent by replicas
 	} {
 		cmd.label = strings.ToUpper(cmd.name)
 		respCommands[cmd.name] = &cmd
@@ -219,11 +228,17 @@ func (c *conn) unknownCommand(args [][]byte) {
 
 // check reports whether a store call succeeded, replying with the error if not.
 func (c *conn) check(err error) bool {
-	if err != nil {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, engine.ErrReplica):
+		c.buf.fail(errOnReplica)
+	case errors.Is(err, engine.ErrLoading):
+		c.buf.fail(errNotLoaded)
+	default:
 		c.buf.fail("ERR " + c.srv.errText(err))
-		return false
 	}
-	return true
+	return false
 }
 
 // lookup is View with missing keys reported as found == false. A real failure has
@@ -315,7 +330,11 @@ func (c *conn) cmdHello(args [][]byte) {
 	c.buf.bulkString("mode")
 	c.buf.bulkString("standalone")
 	c.buf.bulkString("role")
-	c.buf.bulkString("master")
+	if c.srv.isReplica() {
+		c.buf.bulkString("replica")
+	} else {
+		c.buf.bulkString("master")
+	}
 	c.buf.bulkString("modules")
 	c.buf.array(0)
 }
