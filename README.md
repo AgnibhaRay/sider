@@ -268,6 +268,10 @@ As a rule of thumb the process needs (5 x `--memtable-bytes` + `--cache-bytes` +
 
 If strangers can reach the ports, also lower `--max-clients`: a connection can cost up to about 130 KiB before it has authenticated.
 
+### Upgrading from 2.2
+
+Replace the binary and restart. Nothing is converted. The process needs about 65 MB more memory with the defaults, and `REPLICAOF` is new: see the top of [CHANGELOG.md](CHANGELOG.md).
+
 ### Upgrading from 2.1
 
 Back up, stop the old server, and start the new one with the same `--data-dir` and `--wal-file`. The first start converts the files and then moves the originals to `<data-dir>/legacy-backup`, which you can delete once satisfied. This needs free space for a second copy, and 2.1 cannot read the result. If the paths are wrong, so that the new server would start empty next to the old tables, it refuses to start.

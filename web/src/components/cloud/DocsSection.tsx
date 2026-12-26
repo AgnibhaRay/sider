@@ -112,7 +112,7 @@ const ENGINE = [
   },
   {
     title: "Limits",
-    body: "Keys up to 64 KiB, values up to 16 MiB. One process owns a data directory. There is no replication.",
+    body: "Keys up to 64 KiB, values up to 16 MiB. One process owns a data directory. Replicas hold all of the data, follow a moment behind, and take over only when you say so.",
   },
 ];
 
