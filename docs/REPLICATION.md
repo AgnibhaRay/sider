@@ -115,7 +115,7 @@ A backup is not part of any group. To start over from one, restore it on the pri
 
 Do not copy a data directory together with the file `REPLICATION` to a second server. Two servers would have the same identity, and the primary refuses the second while the first is connected. Delete the file in the copy.
 
-Do not open the data directory of a group with anything but the server: not with a program that embeds the engine, nor with a version of Sider from before replication. A write made that way on a replica takes the place of one of its primary, and nobody notices that the replica lacks that one. If it has happened, stop the replica, delete `REPLICATION` and start it again: it gets a new copy. The server refuses to start on such a directory with `--replication=false`. To take a server out of its group for good, stop it and delete `REPLICATION`.
+Do not open the data directory of a group with anything but the server: not with a program that embeds the engine, nor with Sider 2.2 or older. A write made that way on a replica takes the place of one of its primary, and nobody notices that the replica lacks that one. If it has happened, stop the replica, delete `REPLICATION` and start it again: it gets a new copy. The server refuses to start on such a directory with `--replication=false`. To take a server out of its group for good, stop it and delete `REPLICATION`.
 
 `--replication=false` turns all of this off. Consider it if you give tokens to people you do not trust with the machine: `REPLICAOF` makes the server connect to an address of the client's choice. sider-cloud always sets it for the databases that it runs.
 

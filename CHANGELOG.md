@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 2.3.0 (2026-12-26)
+
+Sider can run on several machines, and one connection can write as fast as many.
+
+### Before you upgrade from 2.2
+
+* Nothing is converted. Replace the binary and restart. 2.2 can still open the data, unless the server has become part of a group with replicas.
+* **The process needs more memory**: about 145 MB with the defaults instead of 80, because it keeps what is read most in memory. `--cache-bytes 0` turns that off.
+* **A client with the token can make the server follow another one**, with `REPLICAOF`, which replaces its data. If you give the token to people you do not trust with that, start the server with `--replication=false`. sider-cloud does so for its databases.
 
 ### Faster
 

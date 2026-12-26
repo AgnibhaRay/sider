@@ -28,7 +28,7 @@ import (
 )
 
 // version can be set with -ldflags "-X main.version=...".
-var version = "2.2.0"
+var version = "2.3.0"
 
 const shutdownTimeout = 10 * time.Second
 
