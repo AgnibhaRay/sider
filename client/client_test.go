@@ -326,7 +326,11 @@ func TestTLS(t *testing.T) {
 		t.Fatalf("the liveness check rejected a healthy TLS connection: %d connections", n)
 	}
 	f.DropConnections()
-	eventually(t, "connections are gone", func() bool { return f.openConns() == 0 })
+	eventually(t, "the client can know that its connections are gone", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return f.openConns() == 0 && !slices.ContainsFunc(c.idle, func(cn *conn) bool { return !cn.stale() })
+	})
 	if _, err := c.Incr(ctx, "n"); err != nil {
 		t.Fatalf("after a drop: %v", err)
 	}
