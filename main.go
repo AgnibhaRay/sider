@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,7 +22,9 @@ import (
 	"unicode"
 
 	"github.com/AgnibhaRay/sider/v2/engine"
+	"github.com/AgnibhaRay/sider/v2/internal/replication"
 	"github.com/AgnibhaRay/sider/v2/internal/server"
+	"github.com/AgnibhaRay/sider/v2/internal/vfs"
 )
 
 // version can be set with -ldflags "-X main.version=...".
@@ -45,11 +48,18 @@ type config struct {
 	maxClients       int
 	idleTimeout      time.Duration
 	tlsCert, tlsKey  string
+	replication      bool
+	replicaOf        string
+	advertise        string
+	primaryTLS       bool
+	primaryTLSCA     string
+	replicaLogBytes  int64
 	logFormat        string
 	version          bool
 
-	syncMode engine.SyncMode
-	tls      *tls.Config
+	syncMode   engine.SyncMode
+	tls        *tls.Config
+	primaryCfg *tls.Config // for the connection to the primary; nil without TLS
 }
 
 func main() {
@@ -89,6 +99,15 @@ func run(ctx context.Context, args []string, env func(string) (string, bool), st
 }
 
 func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
+	keepLog := int64(0)
+	if replication.InUse(vfs.OS(), cfg.dataDir) {
+		if !cfg.replication {
+			// What is written without it could later be taken for what replicas have.
+			return fmt.Errorf("the database in %s has replicas or is one, but replication is turned off (--replication=false); "+
+				"to make it independent of the others for good, delete the file REPLICATION there", cfg.dataDir)
+		}
+		keepLog = cfg.replicaLogBytes
+	}
 	db, err := engine.Open(engine.Options{
 		Dir:             cfg.dataDir,
 		WALPath:         cfg.walFile,
@@ -97,6 +116,7 @@ func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
 		MemtableBytes:   cfg.memtableBytes,
 		MemtableEntries: cfg.memtableLimit,
 		CacheBytes:      cfg.engineCache(),
+		KeepLogBytes:    keepLog,
 		Logger:          log,
 	})
 	if err != nil {
@@ -142,6 +162,25 @@ func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
 		log.Warn("lowered --max-clients to fit the limit on open files (ulimit -n)", "max_clients", maxClients, "wanted", cfg.maxClients)
 	}
 
+	var node *replication.Node
+	if cfg.replication {
+		node, err = replication.Open(replication.Options{
+			DB:        db,
+			Dir:       cfg.dataDir,
+			Primary:   cfg.replicaOf,
+			Name:      cfg.name,
+			Advertise: advertisedAddress(cfg.advertise, tcp.Addr()),
+			Token:     cfg.authToken,
+			TLS:       cfg.primaryCfg,
+			LogBytes:  cfg.replicaLogBytes,
+			Logger:    log,
+		})
+		if err != nil {
+			return err
+		}
+		defer node.Close() // before the database is
+	}
+
 	srv := server.New(db, server.Config{
 		Name:          cfg.name,
 		Version:       version,
@@ -153,10 +192,11 @@ func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
 		SyncMode:      cfg.sync,
 		TLS:           cfg.tls,
 		Backups:       backups,
+		Replication:   node,
 		Logger:        log,
 	})
 	log.Info("sider is ready", "version", version, "name", cfg.name, "tcp", tcp.Addr().String(), "http", httpAddr,
-		"data_dir", cfg.dataDir, "wal", cfg.walFile, "backup_dir", cfg.backupDir, "sync", cfg.sync, "auth", cfg.authToken != "", "tls", cfg.tls != nil)
+		"data_dir", cfg.dataDir, "wal", cfg.walFile, "backup_dir", cfg.backupDir, "sync", cfg.sync, "auth", cfg.authToken != "", "tls", cfg.tls != nil, "replica", node != nil && node.IsReplica())
 
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(tcp, web) }()
@@ -172,6 +212,23 @@ func serve(ctx context.Context, cfg config, log *slog.Logger) (err error) {
 		log.Warn("cut connections that did not finish in time", "error", err)
 	}
 	return serveErr
+}
+
+// advertisedAddress is what the other nodes and their clients are told. A listener on
+// all interfaces does not know its address; the primary fills in where it sees the
+// replica come from.
+func advertisedAddress(given string, listener net.Addr) string {
+	if given != "" {
+		return given
+	}
+	host, port, err := net.SplitHostPort(listener.String())
+	if err != nil {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip == nil || ip.IsUnspecified() {
+		host = ""
+	}
+	return net.JoinHostPort(host, port)
 }
 
 func warnIfExposed(log *slog.Logger, cfg config, listener string, addr net.Addr) {
@@ -206,6 +263,12 @@ func parseConfig(args []string, env func(string) (string, bool), output io.Write
 	fs.DurationVar(&c.idleTimeout, "idle-timeout", 0, "disconnect clients idle this long; 0 = never; subscribers are exempt")
 	fs.StringVar(&c.tlsCert, "tls-cert", "", "certificate file (PEM); enables TLS on both listeners")
 	fs.StringVar(&c.tlsKey, "tls-key", "", "private key file (PEM)")
+	fs.StringVar(&c.replicaOf, "replica-of", "", "host:port of the primary to follow; this server is then a read-only replica")
+	fs.StringVar(&c.advertise, "advertise", "", "host:port at which others reach this server; shown on the primary; default: as seen from there")
+	fs.BoolVar(&c.primaryTLS, "primary-tls", false, "connect to the primary with TLS")
+	fs.StringVar(&c.primaryTLSCA, "primary-tls-ca", "", "file of certificates (PEM) to trust instead of the system's; implies --primary-tls")
+	fs.Int64Var(&c.replicaLogBytes, "replica-log-bytes", replication.DefaultLogBytes, "log to keep for replicas that are away; those that miss more get a new copy")
+	fs.BoolVar(&c.replication, "replication", true, "allow replicas to connect, and clients to change the role with REPLICAOF")
 	fs.StringVar(&c.logFormat, "log-format", "text", "text or json")
 	fs.BoolVar(&c.version, "version", false, "print the version and exit")
 	if err := fs.Parse(args); err != nil {
@@ -303,6 +366,9 @@ func (c *config) validate() error {
 		return errors.New("the auth token must not contain spaces or control characters")
 	}
 
+	if err := c.validateReplication(); err != nil {
+		return err
+	}
 	if (c.tlsCert == "") != (c.tlsKey == "") {
 		return errors.New("tls-cert and tls-key must be set together")
 	}
@@ -312,6 +378,39 @@ func (c *config) validate() error {
 			return fmt.Errorf("loading the TLS certificate: %w", err)
 		}
 		c.tls = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	}
+	return nil
+}
+
+func (c *config) validateReplication() error {
+	if c.replicaLogBytes <= 0 {
+		return errors.New("replica-log-bytes must be positive")
+	}
+	if c.replicaOf != "" && !c.replication {
+		return errors.New("replica-of needs replication, which is turned off")
+	}
+	for name, addr := range map[string]string{"replica-of": c.replicaOf, "advertise": c.advertise} {
+		if addr == "" {
+			continue
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if n, portErr := strconv.ParseUint(port, 10, 16); err != nil || host == "" || portErr != nil || n == 0 {
+			return fmt.Errorf("%s: %q is not host:port", name, addr)
+		}
+	}
+	if !c.primaryTLS && c.primaryTLSCA == "" {
+		return nil
+	}
+	c.primaryCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	if c.primaryTLSCA != "" {
+		pem, err := os.ReadFile(c.primaryTLSCA)
+		if err != nil {
+			return fmt.Errorf("primary-tls-ca: %w", err)
+		}
+		c.primaryCfg.RootCAs = x509.NewCertPool()
+		if !c.primaryCfg.RootCAs.AppendCertsFromPEM(pem) {
+			return fmt.Errorf("primary-tls-ca: no certificate in %s", c.primaryTLSCA)
+		}
 	}
 	return nil
 }

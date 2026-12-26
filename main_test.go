@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -341,6 +342,151 @@ func TestStartupFailures(t *testing.T) {
 	}
 }
 
+func TestAdvertisedAddress(t *testing.T) {
+	for _, test := range []struct{ given, listener, want string }{
+		{"db:1", "10.0.0.5:4000", "db:1"}, {"", "10.0.0.5:4000", "10.0.0.5:4000"}, {"", "[::]:4000", ":4000"}, {"", "0.0.0.0:4000", ":4000"}, {"", "[::1]:4000", "[::1]:4000"},
+	} {
+		addr, err := net.ResolveTCPAddr("tcp", test.listener)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := advertisedAddress(test.given, addr); got != test.want {
+			t.Errorf("%q on %s: %q, want %q", test.given, test.listener, got, test.want)
+		}
+	}
+}
+
+// process is a server in a process of its own, which can be killed. It keeps its
+// port when it is started again.
+type process struct {
+	t      *testing.T
+	args   []string
+	env    []string
+	server instance
+	cmd    *exec.Cmd
+	wait   func() int
+}
+
+func (p *process) start(extra ...string) {
+	p.t.Helper()
+	args := append(slices.Clone(p.args), extra...)
+	if p.server.tcp != "" {
+		args = append(args, "--port", p.server.tcp)
+	}
+	cmd := exec.Command(os.Args[0], args...)
+	cmd.Env = append(append(os.Environ(), "SIDER_TEST_RUN_MAIN=1"), p.env...)
+	log := &logBuffer{ready: make(chan [2]string, 1)}
+	cmd.Stderr = log
+	if err := cmd.Start(); err != nil {
+		p.t.Fatal(err)
+	}
+	p.cmd, p.wait = cmd, sync.OnceValue(func() int { cmd.Wait(); return cmd.ProcessState.ExitCode() })
+	p.t.Cleanup(p.kill)
+	p.server = awaitReady(p.t, log, p.wait)
+}
+
+func (p *process) kill() {
+	p.cmd.Process.Kill()
+	p.wait()
+}
+
+func (p *process) replication() (st struct {
+	Role     string
+	Term     int
+	Primary  struct{ State, Error string }
+	Replicas []struct {
+		Name, State string
+		Behind      int
+	}
+}) {
+	p.t.Helper()
+	resp, err := http.Get("http://" + p.server.web + "/api/replication")
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		p.t.Fatal(err)
+	}
+	return st
+}
+
+func (p *process) role(primary string) {
+	p.t.Helper()
+	resp, err := http.Post("http://"+p.server.web+"/api/replication/role", "application/json", strings.NewReader(`{"primary": "`+primary+`"}`))
+	if err != nil {
+		p.t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if body, _ := io.ReadAll(resp.Body); resp.StatusCode != 200 {
+		p.t.Fatalf("change of role: %d %s", resp.StatusCode, body)
+	}
+}
+
+func eventually(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(testTimeout); !ok(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting until %s", what)
+		}
+	}
+}
+
+// Three servers. The primary is killed, a replica takes over, and the old one comes
+// back as a replica.
+func TestFailover(t *testing.T) {
+	start := func(name string, extra ...string) *process {
+		p := &process{t: t, args: append(dirArgs(t.TempDir()), "--name", name)}
+		p.start(extra...)
+		return p
+	}
+	a := start("a")
+	expect(t, a.server.session(t), "PUT k 1", "OK", "PUT before 1", "OK")
+	b := start("b", "--replica-of", a.server.tcp)
+	c := start("c", "--replica-of", a.server.tcp)
+	complete := func(p *process, n int) func() bool {
+		return func() bool {
+			st, following := p.replication(), 0
+			for _, r := range st.Replicas {
+				if r.State == "following" && r.Behind == 0 {
+					following++
+				}
+			}
+			return st.Role == "primary" && following == n
+		}
+	}
+	eventually(t, "both follow", complete(a, 2))
+	expect(t, a.server.session(t), "PUT k 2", "OK")
+	eventually(t, "both have it", complete(a, 2))
+	expect(t, b.server.session(t), "GET k", "2", "GET before", "1", "PUT k x", "ERR this is a read-only replica; write to its primary")
+
+	a.kill()
+	expect(t, c.server.session(t), "GET k", "2")
+	b.role("")
+	c.role(b.server.tcp)
+	expect(t, b.server.session(t), "PUT k 3", "OK")
+	eventually(t, "c follows b", complete(b, 1))
+	expect(t, c.server.session(t), "GET k", "3")
+
+	// The new primary stays one, though its flags still say otherwise.
+	b.kill()
+	b.start("--replica-of", a.server.tcp)
+	expect(t, b.server.session(t), "PUT k 4", "OK")
+	a.start("--replica-of", b.server.tcp)
+	eventually(t, "a and c follow b", complete(b, 2))
+	expect(t, a.server.session(t), "GET k", "4", "GET before", "1", "PUT k x", "ERR this is a read-only replica; write to its primary")
+	if st := b.replication(); st.Term != 2 || len(st.Replicas) != 2 {
+		t.Errorf("%+v", st)
+	}
+
+	// Taking part cannot be turned off by accident.
+	c.kill()
+	var stderr bytes.Buffer
+	if code := run(context.Background(), append(c.args, "--replication=false"), noEnv, io.Discard, &stderr); code != 1 || !strings.Contains(stderr.String(), "delete the file REPLICATION") {
+		t.Errorf("without replication: exit code %d, output %s", code, &stderr)
+	}
+}
+
 func TestVersionAndHelp(t *testing.T) {
 	var out bytes.Buffer
 	if code := run(context.Background(), []string{"--version"}, noEnv, &out, io.Discard); code != 0 || out.String() != "sider "+version+"\n" {
@@ -376,7 +522,7 @@ func TestParseConfigDefaults(t *testing.T) {
 	want := config{
 		port: "127.0.0.1:4000", httpPort: "127.0.0.1:4001", dataDir: "data", walFile: "sider.wal", name: "sider-primary",
 		memtableBytes: 8 << 20, cacheBytes: 32 << 20, sync: "always", syncMode: engine.SyncAlways, syncInterval: 100 * time.Millisecond,
-		maxClients: 10000, logFormat: "text",
+		maxClients: 10000, logFormat: "text", replication: true, replicaLogBytes: 256 << 20,
 	}
 	if !reflect.DeepEqual(c, want) {
 		t.Errorf("got  %+v\nwant %+v", c, want)
@@ -439,6 +585,17 @@ func TestFlagsAndEnvironment(t *testing.T) {
 		{name: "bad variable", env: map[string]string{"SIDER_MAX_CLIENTS": "many"}, err: "SIDER_MAX_CLIENTS"},
 		{name: "certificate without key", args: []string{"--tls-cert", "x"}, err: "set together"},
 		{name: "missing certificate", args: []string{"--tls-cert", "/none/c", "--tls-key", "/none/k"}, err: "TLS certificate"},
+		{name: "replica", args: []string{"--replica-of", "db1.internal:4000", "--advertise", "[::1]:4000", "--primary-tls"}, env: map[string]string{"SIDER_REPLICA_LOG_BYTES": "5"},
+			check: func(c config) bool {
+				return c.replicaOf == "db1.internal:4000" && c.advertise == "[::1]:4000" && c.primaryCfg != nil && c.primaryCfg.RootCAs == nil && c.replicaLogBytes == 5
+			}},
+		{name: "replica of a port", args: []string{"--replica-of", ":4000"}, err: "replica-of"},
+		{name: "replica of a name", args: []string{"--replica-of", "db1"}, err: "replica-of"},
+		{name: "replica without replication", args: []string{"--replica-of", "a:1", "--replication=false"}, err: "turned off"},
+		{name: "bad address to advertise", args: []string{"--advertise", "a:b"}, err: "advertise"},
+		{name: "missing CA", args: []string{"--primary-tls-ca", emptyFile + "x"}, err: "primary-tls-ca"},
+		{name: "empty CA", args: []string{"--primary-tls-ca", emptyFile}, err: "no certificate"},
+		{name: "no log to keep", args: []string{"--replica-log-bytes", "0"}, err: "replica-log-bytes"},
 		{name: "no port", args: []string{"--port", ""}, err: "port"},
 		{name: "negative limit", args: []string{"--memtable-limit", "-1"}, err: "negative"},
 		{name: "stray argument", args: []string{"serve"}, err: "unexpected argument"},

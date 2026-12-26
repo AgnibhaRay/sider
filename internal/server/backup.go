@@ -192,6 +192,9 @@ func (s *Server) backup(name string) error {
 	if b == nil {
 		return errBackupsOff
 	}
+	if err := s.loaded(); err != nil {
+		return err
+	}
 	start := time.Now()
 	err := b.create(s.ctx, s.store, name)
 	switch {

@@ -42,6 +42,9 @@ const (
 	reqBatch // of the kinds above
 	// The kinds from here on are run on their own, not as part of a group.
 	reqClear
+	reqApply
+	reqInstall
+	reqMode
 	reqRotate
 	reqProbe
 )
@@ -59,6 +62,8 @@ type request struct {
 	at    int64
 	delta int64
 	old   bool // for reqSet: return the previous entry like reqGet
+	adopt *adoption
+	mode  Mode
 
 	ok  bool
 	n   int64
@@ -242,8 +247,23 @@ func (db *DB) commit(group []*request) {
 		}
 		return
 	case reqClear:
+		if db.mode != Primary {
+			r.err = ErrReplica
+			return
+		}
 		r.n, r.err = db.clearPrefix(r.key)
 		db.resetScratch()
+		return
+	case reqApply:
+		r.err = db.apply(r.value)
+		db.resetScratch()
+		return
+	case reqInstall:
+		r.err = db.replaceAll(r.adopt)
+		return
+	case reqMode:
+		db.setMode(r.mode)
+		r.n = int64(db.lastSeq)
 		return
 	}
 
@@ -280,7 +300,7 @@ func (db *DB) commit(group []*request) {
 			}
 		}
 	}
-	if err := db.write(); err != nil {
+	if err := db.write(db.buf); err != nil {
 		// Even requests that wrote nothing may have been answered from the
 		// effects of ones that failed.
 		for _, r := range group {
@@ -300,7 +320,11 @@ func (db *DB) encode(r *request, now int64) {
 		return // refused before it was queued
 	}
 	start := len(db.ops)
-	r.err = db.evaluate(r, now)
+	if db.mode == Primary || r.kind == reqGet {
+		r.err = db.evaluate(r, now)
+	} else {
+		r.err = ErrReplica
+	}
 	if r.err == nil && recordSize(db.ops[start:]) > maxRecordSize {
 		r.err = fmt.Errorf("sider: write exceeds %d bytes", maxRecordSize)
 	}
@@ -337,15 +361,17 @@ func (db *DB) resetScratch() {
 	clear(db.overlay)
 }
 
-// write logs db.buf, which encodes db.ops, and then makes db.ops visible.
-func (db *DB) write() error {
+// write logs records, which encode db.ops, and then makes db.ops visible.
+func (db *DB) write(records []byte) error {
 	if len(db.ops) == 0 {
 		return nil
 	}
 	before := db.wal.size.Load()
-	err := db.wal.append(db.buf)
+	err := db.wal.append(records)
 	if err != nil {
-		db.refused = max(db.refused, len(db.buf))
+		db.refused = max(db.refused, len(records))
+	} else if db.opts.Sync == SyncNever {
+		db.wal.publish(db.wal.size.Load())
 	} else if db.opts.Sync == SyncAlways {
 		if err = db.wal.sync(); err != nil {
 			// The kernel may have dropped the unwritten pages while still
@@ -357,12 +383,12 @@ func (db *DB) write() error {
 	if err != nil {
 		return db.storageError(err)
 	}
-	mem := db.state.Load().mem
+	st := db.state.Load()
 	for i := range db.ops {
 		db.lastSeq++
-		mem.add(db.lastSeq, &db.ops[i])
+		st.mem.add(db.lastSeq, &db.ops[i])
 	}
-	db.visible.Store(db.lastSeq)
+	st.visible.Store(db.lastSeq)
 	db.writeBatches.Add(1)
 	db.writes.Add(uint64(len(db.ops)))
 	return nil
@@ -417,19 +443,34 @@ func (db *DB) rotate(stall bool) error {
 		return nil
 	}
 
-	size := db.wal.size.Load()
-	if err := db.wal.rotate(); err != nil {
-		return db.storageError(err)
+	if err := db.newSegment(); err != nil {
+		return err
 	}
 	db.mu.Lock()
 	st := db.state.Load()
 	st.mem.lastSeq = db.lastSeq
 	st.mem.nextSegment = db.wal.num
-	db.oldSegments = append(db.oldSegments, segment{db.wal.num - 1, size})
-	imm := append(append(make([]*memtable, 0, len(st.imm)+1), st.imm...), st.mem)
-	db.state.Store(&readState{mem: newMemtable(), imm: imm, tables: st.tables})
+	next := *st
+	next.mem = newMemtable()
+	next.imm = append(append(make([]*memtable, 0, len(st.imm)+1), st.imm...), st.mem)
+	db.state.Store(&next)
 	db.mu.Unlock()
 	kick(db.flushKick)
+	return nil
+}
+
+// newSegment goes on in another WAL segment.
+func (db *DB) newSegment() error {
+	size := db.wal.size.Load()
+	if err := db.wal.rotate(); err != nil {
+		return db.storageError(err)
+	}
+	db.mu.Lock()
+	done := db.segment
+	done.size = size
+	db.oldSegments = append(db.oldSegments, done)
+	db.segment = segment{num: db.wal.num, after: db.lastSeq}
+	db.mu.Unlock()
 	return nil
 }
 
@@ -613,7 +654,7 @@ func (db *DB) clearPrefix(prefix string) (deleted int64, err error) {
 			}
 		}
 		db.buf = appendRecord(db.buf[:0], db.lastSeq+1, db.ops)
-		if err := db.write(); err != nil {
+		if err := db.write(db.buf); err != nil {
 			return deleted, err
 		}
 		deleted += int64(len(db.ops))

@@ -324,9 +324,13 @@ func (t *table) readBlock(i int, buf []byte) (entries, _ []byte, err error) {
 	}
 	entries, ok := checkCRC(buf)
 	if !ok {
-		return nil, buf, corruptf("%s: checksum mismatch in block at offset %d", t.f.Name(), ref.offset)
+		return nil, buf, t.damaged(i)
 	}
 	return entries, buf, nil
+}
+
+func (t *table) damaged(i int) error {
+	return corruptf("%s: checksum mismatch in block at offset %d", t.f.Name(), t.index[i].offset)
 }
 
 func (t *table) malformed(i int) error {

@@ -18,7 +18,7 @@ What it promises, by default (`--sync always`):
 
 What it does not do:
 
-* **Single node.** No replication, clustering or failover. If the machine is lost, so is everything since the last backup.
+* **No automatic failover and no sharding.** Other machines can hold [live copies](#several-machines) that serve reads and take over when you say so. Copying is asynchronous: if the primary is lost, so are the writes that no copy had yet. Every server holds all the data. Without a copy, losing the machine means losing everything since the last backup.
 * **Strings only.** No lists, hashes, sets, streams, scripts or `MULTI`. One database.
 * **Pub/sub is at most once and in memory.** A message reaches the subscribers connected at that moment. A subscriber that disconnects or falls too far behind misses messages.
 * **No eviction.** There is no memory or disk limit after which old keys are dropped. Expired keys disappear at once for readers; compaction reclaims their space later.
@@ -131,6 +131,7 @@ The port serves both protocols and tells them apart by the first byte.
 | Expiry | `EXPIRE` `PEXPIRE` `EXPIREAT` `PEXPIREAT` `PERSIST` `TTL` `PTTL` |
 | Pub/sub | `SUBSCRIBE` `UNSUBSCRIBE` `PUBLISH` |
 | Connection | `AUTH` `HELLO` `PING` `ECHO` `QUIT` `SELECT 0` `CLIENT` `COMMAND` `INFO` |
+| Replication | `REPLICAOF host port` `REPLICAOF NO ONE` `ROLE` `WAIT` `REPLICATION STATUS` `REPLICATION FORGET node` |
 | Sider's own | `CLEAR prefix` (delete every key with the prefix; `CLEAR ""` deletes all) `COMPACT` `BACKUP [name]` |
 
 **Line protocol**, for `nc` and existing v2.1 clients. One command per line; the last argument may contain spaces but nothing can contain a newline, so never build a line from untrusted text.
@@ -145,6 +146,7 @@ The port serves both protocols and tells them apart by the first byte.
 | `CLEAR prefix` | `CLEARED n` |
 | `PUBLISH channel message` | `PUBLISHED n` |
 | `SUBSCRIBE channel`, `UNSUBSCRIBE channel` | `SUBSCRIBED channel`, `UNSUBSCRIBED channel`, then `MESSAGE channel message` |
+| `REPLICAOF host port`, `REPLICAOF NO ONE` | `OK` |
 | `AUTH token`, `PING`, `INFO`, `COMPACT` | |
 
 Failures are answered with `ERR ...`.
@@ -153,11 +155,13 @@ Failures are answered with `ERR ...`.
 
 | Endpoint | |
 | --- | --- |
-| `GET /health`, `GET /ready` | Process is up; engine accepts writes. No token needed. |
+| `GET /health`, `GET /ready` | Process is up; engine accepts writes, or, on a replica, has data to serve. No token needed. |
 | `GET /metrics` | Prometheus |
 | `GET /api/stats`, `GET /api/keys?q=&limit=&cursor=` | JSON |
 | `POST /api/exec` | `{"command": "GET key"}`, a line-protocol command; the answer is in `response`, as base64 with `"response_encoding": "base64"` if it is not valid UTF-8 |
 | `POST /api/backup` | [Make a backup](#backup-and-restore); optional body `{"name": "nightly"}` |
+| `GET /api/replication` | The role of this server and [the record](docs/REPLICATION.md) of all others in its group |
+| `POST /api/replication/role`, `POST /api/replication/forget` | `{"primary": "host:port"}` follows that server, `{"primary": ""}` promotes this one; `{"node": "..."}` removes a replica from the record |
 | `GET /api/events` (also `/api/monitor`), `GET /ws/monitor` | Executed commands as they happen, without values |
 
 ## Configuration
@@ -182,10 +186,26 @@ Each flag can also be set as an environment variable; the flag wins.
 | `--idle-timeout` | `SIDER_IDLE_TIMEOUT` | `0` | Disconnect idle clients, except subscribers; 0 is never. With a token set, a client always has 30 seconds to authenticate |
 | `--tls-cert`, `--tls-key` | `SIDER_TLS_CERT`, `SIDER_TLS_KEY` | | PEM files; enables TLS on both ports |
 | `--cors-origins` | `SIDER_CORS_ORIGINS` | | Browser origins that may use the HTTP API |
-| `--name` | `SIDER_NAME` | `sider-primary` | Shown in stats |
+| `--name` | `SIDER_NAME` | `sider-primary` | Shown in stats, and to the other servers of a group |
+| `--replica-of` | `SIDER_REPLICA_OF` | | `host:port` of the primary to follow. This server is then a read-only replica |
+| `--advertise` | `SIDER_ADVERTISE` | as seen by the primary | `host:port` at which clients reach this replica, for the record |
+| `--primary-tls`, `--primary-tls-ca` | `SIDER_PRIMARY_TLS`, `SIDER_PRIMARY_TLS_CA` | | Connect to the primary with TLS; a PEM file with authorities to trust |
+| `--replica-log-bytes` | `SIDER_REPLICA_LOG_BYTES` | `268435456` | Log to keep for replicas that are away, once there are any. Up to four times as much while one gets a copy or catches up |
+| `--replication` | `SIDER_REPLICATION` | `true` | `false` refuses replicas and `REPLICAOF` |
 | `--log-format` | `SIDER_LOG_FORMAT` | `text` | or `json` |
 
 Keys may be up to 64 KiB and values up to 16 MiB.
+
+## Several machines
+
+```bash
+./sider --name db1 --port :4000 --auth-token-file token                          # on db1
+./sider --name db2 --port :4000 --auth-token-file token --replica-of db1:4000    # on db2, db3, ...
+```
+
+A replica gets a copy of everything and then each write as soon as it is on the primary's disk. It serves reads and refuses writes. The primary remembers every replica, across restarts, with where it is and how far it got: `GET /api/replication` shows it. If the primary is lost, promote a replica with `REPLICAOF NO ONE` and point the others to it with `REPLICAOF db2 4000`. After a write, `WAIT 1 1000` waits until a replica has it.
+
+[docs/REPLICATION.md](docs/REPLICATION.md) says what you can rely on, what to do when the primary is lost, and what to monitor. Read it before you depend on this.
 
 ## Operations
 
@@ -234,6 +254,7 @@ Scrape `/metrics` and alert on:
 * `sider_unreadable_tables` > 0: a table is damaged. Reads of the keys in the damaged part fail and the rest works, but the space of old versions in this table and older ones is no longer reclaimed. Check the disk, and restore a backup that you had copied to another one: a backup on the same disk shares the damaged file.
 * `sider_recovery_dropped_bytes` > 0 after a start: the log had a damaged tail. It was set aside in a `*.corrupt-*` file. After a power loss this is normal for writes that were never acknowledged.
 * `sider_backup_failures_total` rising, or no recent backup: `time() - max_over_time(sider_backup_last_success_timestamp_seconds[2d]) > 86400`. The gauge starts at 0 when the server does. Both exist only with `--backup-dir`.
+* With replicas: see [docs/REPLICATION.md](docs/REPLICATION.md#monitoring).
 * `sider_pubsub_slow_subscribers_dropped_total` rising: subscribers cannot keep up.
 * `sider_stuck_clients_dropped_total` rising: clients send without reading the replies. Usually the pipelines are too large.
 
@@ -263,7 +284,7 @@ SIDER_AUTH_TOKEN=$(openssl rand -hex 32) docker compose up -d
 
 ### Many databases on one machine
 
-`cmd/sider-cloud` runs one server process per database, restarts them if they crash, and offers an HTTP API to create, inspect and delete them. `POST /api/databases/{id}/token` replaces a database's token: it restarts the database and answers with the new token once the old one no longer works. It answers 409 if a process left by a killed supervisor still accepts the old one. It does not make backups. It listens on loopback and requires an admin token (`--admin-token-file` or `SIDER_CLOUD_ADMIN_TOKEN`; otherwise it generates one). Run it with `--help` for the flags.
+`cmd/sider-cloud` runs one server process per database, restarts them if they crash, and offers an HTTP API to create, inspect and delete them. `POST /api/databases/{id}/token` replaces a database's token: it restarts the database and answers with the new token once the old one no longer works. It answers 409 if a process left by a killed supervisor still accepts the old one. It does not make backups, and its databases cannot have replicas. It listens on loopback and requires an admin token (`--admin-token-file` or `SIDER_CLOUD_ADMIN_TOKEN`; otherwise it generates one). Run it with `--help` for the flags.
 
 ## Performance
 
@@ -284,7 +305,7 @@ drivers/test.sh                                               # Python and Java 
 drivers/integration.sh HOST PORT [TOKEN]                      # drivers against a running server
 ```
 
-The engine is tested by simulating a power loss at every filesystem operation, injecting disk faults, killing a real process and flipping bits in its files. If `redis-server` 8.4 or newer is installed, the server's replies are compared with it. `main.go` must stay buildable as a single file, because deployments build it that way.
+The engine is tested by simulating a power loss at every filesystem operation, injecting disk faults, killing a real process and flipping bits in its files. Replication is tested with servers that crash, lose their connections and replace each other at random. If `redis-server` 8.4 or newer is installed, the server's replies are compared with it. `main.go` must stay buildable as a single file, because deployments build it that way.
 
 The website and console are in `web/`.
 
