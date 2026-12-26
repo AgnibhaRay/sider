@@ -52,12 +52,12 @@ func TestPanicsAreContained(t *testing.T) {
 		t.Errorf("/api/keys answered %d despite the panic", r.StatusCode)
 	}
 	line.ask("COMPACT") // panics in the background
+	eventually(t, "the panics are counted", func() bool { return ts.stats.panics.Load() == 4 })
 
 	store.hook(nil)
 	if got := dial(t, ts.tcp).ask("PING"); got != "PONG\n" {
 		t.Errorf("server unusable afterwards: %q", got)
 	}
-	eventually(t, "the panics are counted", func() bool { return ts.stats.panics.Load() == 4 })
 }
 
 func TestHTTPRequiresToken(t *testing.T) {
