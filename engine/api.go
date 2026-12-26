@@ -23,6 +23,9 @@ var (
 	ErrEmptyKey      = errors.New("sider: key is empty")
 	ErrNotInteger    = errors.New("sider: value is not an integer or out of range")
 	ErrOverflow      = errors.New("sider: increment or decrement would overflow")
+	ErrReplica       = errors.New("sider: this is a read-only replica; write to its primary")
+	ErrLoading       = errors.New("sider: this replica has not received its data yet")
+	ErrLogGone       = errors.New("sider: the log does not go back that far")
 )
 
 // SyncMode selects when an acknowledged write is durable.
@@ -50,6 +53,8 @@ type Options struct {
 	MaxKeySize      int           // default 64 KiB
 	MaxValueSize    int           // default 16 MiB
 	Logger          *slog.Logger  // default slog.Default()
+	Mode            Mode          // default Primary; see replica.go
+	KeepLogBytes    int64         // of the log to keep for ReadLog; default 0
 	FS              vfs.FS        // default vfs.OS(); a test seam
 	Now             func() time.Time
 }

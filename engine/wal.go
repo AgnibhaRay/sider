@@ -82,8 +82,12 @@ type fatalError struct{ error }
 func (e fatalError) Unwrap() error { return e.error }
 
 type segment struct {
-	num  uint64
-	size int64
+	num   uint64
+	size  int64
+	after uint64 // the sequence before its first
+	// unreadable means that it cannot be used to find records in, nor can those
+	// before it.
+	unreadable bool
 }
 
 func segmentName(base string, num uint64) string { return fmt.Sprintf("%s.%06d", base, num) }
@@ -114,7 +118,7 @@ func listSegments(fsys vfs.FS, base string) ([]segment, error) {
 		if err != nil {
 			return nil, err
 		}
-		segs = append(segs, segment{num, info.Size()})
+		segs = append(segs, segment{num: num, size: info.Size()})
 	}
 	slices.SortFunc(segs, func(a, b segment) int {
 		if a.num < b.num {
@@ -148,6 +152,40 @@ type wal struct {
 	dirty  atomic.Bool // there is something to sync
 	shrunk atomic.Bool // there is a truncation to sync; set before dirty
 	syncs  atomic.Uint64
+
+	// How far readers of the log may go: what is before is on disk, or with
+	// SyncNever as good as it gets.
+	readMu   sync.Mutex
+	readable logPosition
+	advanced chan struct{} // closed when readable changes; nil if nobody waits
+}
+
+// logPosition is a place between two records.
+type logPosition struct {
+	segment uint64
+	offset  int64
+}
+
+// publish lets readers read up to offset in the current segment.
+func (w *wal) publish(offset int64) {
+	w.readMu.Lock()
+	w.readable = logPosition{w.num, offset}
+	if w.advanced != nil {
+		close(w.advanced)
+		w.advanced = nil
+	}
+	w.readMu.Unlock()
+}
+
+// readEnd returns how far the log can be read, and a channel that is closed when that
+// changes.
+func (w *wal) readEnd() (logPosition, <-chan struct{}) {
+	w.readMu.Lock()
+	defer w.readMu.Unlock()
+	if w.advanced == nil {
+		w.advanced = make(chan struct{})
+	}
+	return w.readable, w.advanced
 }
 
 // createSegment makes an empty segment durable. If that fails it is removed
@@ -275,14 +313,17 @@ func (w *wal) syncLocked() error {
 		return nil
 	}
 	w.syncs.Add(1)
+	size := w.size.Load()
 	sync := w.file.SyncData
 	if w.shrunk.Swap(false) {
 		sync = w.file.Sync
 	}
 	if err := sync(); err != nil {
 		w.lost = fatalError{fmt.Errorf("sync WAL: %w", err)}
+		return w.lost
 	}
-	return w.lost
+	w.publish(size)
+	return nil
 }
 
 // rotate starts the next segment. The current one is synced first in every
@@ -309,10 +350,11 @@ func (w *wal) rotate() error {
 	return nil
 }
 
-// start sets the size of a file that has just been opened.
+// start sets the size of a file that has just been opened, all of it synced.
 func (w *wal) start(size int64) {
 	w.size.Store(size)
 	w.end, w.full = size, false
+	w.publish(size)
 }
 
 // readSegment calls fn for each valid record from the start of a segment and

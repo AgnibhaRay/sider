@@ -8,26 +8,32 @@ import (
 
 // Checkpoint writes a consistent, independently openable copy to dir, which
 // must not exist or must be empty.
-func (db *DB) Checkpoint(ctx context.Context, dir string) (err error) {
+func (db *DB) Checkpoint(ctx context.Context, dir string) error {
+	_, err := db.checkpoint(ctx, dir)
+	return err
+}
+
+// checkpoint also returns the last sequence in the copy.
+func (db *DB) checkpoint(ctx context.Context, dir string) (seq uint64, err error) {
 	if err := db.enter(); err != nil {
-		return err
+		return 0, err
 	}
 	defer db.active.Done()
 	if err := mkdirAll(db.fs, dir); err != nil {
-		return fmt.Errorf("sider: checkpoint: %w", err)
+		return 0, fmt.Errorf("sider: checkpoint: %w", err)
 	}
 	// If dir was there already its name may not be durable. Best effort, because
 	// the directory above it may not be ours to open.
 	db.fs.SyncDir(filepath.Dir(dir))
 	entries, err := db.fs.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("sider: checkpoint: %w", err)
+		return 0, fmt.Errorf("sider: checkpoint: %w", err)
 	}
 	if len(entries) > 0 {
-		return fmt.Errorf("sider: checkpoint: %s is not empty", dir)
+		return 0, fmt.Errorf("sider: checkpoint: %s is not empty", dir)
 	}
 	if err := db.Flush(ctx); err != nil {
-		return err
+		return 0, err
 	}
 
 	// The tables hold every write up to the manifest's last sequence and none
@@ -56,21 +62,21 @@ func (db *DB) Checkpoint(ctx context.Context, dir string) (err error) {
 	}
 	for _, t := range set.tables {
 		if err := poll(); err != nil {
-			return err
+			return 0, err
 		}
 		src, dst := tableName(db.opts.Dir, t.num), tableName(dir, t.num)
 		created = append(created, dst)
 		if db.fs.Link(src, dst) != nil {
 			if err := copyFile(db.fs, src, dst, poll); err != nil {
-				return err
+				return 0, err
 			}
 		}
 	}
 	if err := db.fs.SyncDir(dir); err != nil {
-		return err
+		return 0, err
 	}
 	created = append(created, filepath.Join(dir, manifestName))
 	m.id, m.walSegment = 0, 0
 	_, err = writeManifest(db.fs, dir, &m)
-	return err
+	return m.lastSeq, err
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 
 	"github.com/AgnibhaRay/sider/v2/internal/vfs"
 )
@@ -92,7 +93,9 @@ func (db *DB) recover() error {
 		return err
 	}
 	db.lastSeq = m.lastSeq
-	db.state.Store(&readState{mem: newMemtable(), tables: newTableSet(tables)})
+	visible := new(atomic.Uint64)
+	defer func() { visible.Store(db.lastSeq) }()
+	db.state.Store(&readState{mem: newMemtable(), tables: newTableSet(tables), visible: visible, loading: db.mode == LoadingReplica})
 	if m.id == 0 {
 		// Stored before the first segment exists, so that one found later without
 		// it is known to be foreign.
@@ -125,10 +128,11 @@ func (db *DB) recover() error {
 		return err
 	}
 	db.manifest = *m
-	db.visible.Store(db.lastSeq)
+
+	db.findLogStarts()
 
 	// Everything is accounted for, so what is left over can go.
-	db.removeSegments(m.walSegment)
+	db.removeSegments()
 	named := make(map[uint64]bool, len(m.tables))
 	for _, t := range m.tables {
 		named[t.num] = true
@@ -248,7 +252,9 @@ func (db *DB) replay(segs []segment, first uint64) error {
 			if db.memFull() {
 				st := db.state.Load()
 				st.mem.lastSeq, st.mem.nextSegment = db.lastSeq, s.num+1
-				db.state.Store(&readState{mem: newMemtable(), imm: append(st.imm, st.mem), tables: st.tables})
+				next := *st
+				next.mem, next.imm = newMemtable(), append(st.imm, st.mem)
+				db.state.Store(&next)
 			}
 			continue
 		}
@@ -256,10 +262,10 @@ func (db *DB) replay(segs []segment, first uint64) error {
 			// Not a torn write: the header is synced before anything follows it.
 			return corruptf("%s: bad WAL header", name)
 		}
+		db.wal.num = s.num
 		if err := db.resume(name, valid, s.size); err != nil {
 			return err
 		}
-		db.wal.num = s.num
 	}
 	db.oldSegments = segs[: len(segs)-1 : len(segs)-1]
 	return nil

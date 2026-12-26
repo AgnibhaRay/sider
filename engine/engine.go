@@ -32,8 +32,7 @@ type DB struct {
 	cache *blockCache
 
 	// What reads use, without locks.
-	state   atomic.Pointer[readState]
-	visible atomic.Uint64
+	state atomic.Pointer[readState]
 
 	// The queue of writes. leading is set while some goroutine is the leader.
 	qmu     sync.Mutex
@@ -50,10 +49,12 @@ type DB struct {
 	overlaid bool
 	lastSeq  uint64
 	refused  int // bytes of the largest append that failed, until a probe succeeds
+	mode     Mode
 	wal      *wal
 
 	manifestMu sync.Mutex // serializes manifest changes; taken before mu
 	compactSem chan struct{}
+	removeMu   sync.Mutex // serializes the removal of segments; taken before mu
 
 	// mu is held only briefly, never during I/O. It also serializes changes of
 	// state.
@@ -61,10 +62,14 @@ type DB struct {
 	changed         chan struct{} // closed and replaced whenever wait should look again
 	manifest        manifest      // as last committed
 	nextFile        uint64
+	segment         segment   // the active one; its size is in wal
 	oldSegments     []segment // on disk besides the active one, ascending
-	garbage         []uint64  // tables whose files can be deleted
-	disowned        []uint64  // tables that become garbage with the next manifest
-	flushErr        error     // of the latest attempt
+	keepLog         int64     // bytes of oldSegments to keep though they are not needed
+	readers         map[*LogReader]struct{}
+	installs        uint64   // calls of Install that replaced everything
+	garbage         []uint64 // tables whose files can be deleted
+	disowned        []uint64 // tables that become garbage with the next manifest
+	flushErr        error    // of the latest attempt
 	flushFailures   uint64
 	compactErr      error // of the latest attempt
 	compactFailures uint64
@@ -96,6 +101,9 @@ func (o *Options) setDefaults() error {
 	}
 	if o.Sync < SyncAlways || o.Sync > SyncNever {
 		return fmt.Errorf("sider: unknown sync mode %d", o.Sync)
+	}
+	if o.Mode < Primary || o.Mode > LoadingReplica {
+		return fmt.Errorf("sider: unknown mode %d", o.Mode)
 	}
 	if o.SyncInterval <= 0 {
 		o.SyncInterval = 100 * time.Millisecond
@@ -146,6 +154,9 @@ func Open(opts Options) (*DB, error) {
 		probeKick:    make(chan struct{}, 1),
 		closing:      make(chan struct{}),
 		stallTimeout: stallTimeout,
+		mode:         opts.Mode,
+		keepLog:      opts.KeepLogBytes,
+		readers:      make(map[*LogReader]struct{}),
 	}
 	for _, dir := range []string{opts.Dir, filepath.Dir(opts.WALPath)} {
 		if err := mkdirAll(db.fs, dir); err != nil {
@@ -383,6 +394,9 @@ func (db *DB) scan(prefix, after string, fn func(r *record, tier string) bool) e
 		return err
 	}
 	defer snap.release()
+	if snap.state.loading {
+		return ErrLoading
+	}
 	start := prefix
 	if after != "" && after >= prefix {
 		start = after + "\x00" // the first key greater than after
@@ -452,7 +466,7 @@ func (db *DB) Flush(ctx context.Context) error {
 		return err
 	}
 	db.mu.Lock()
-	failures := db.flushFailures
+	failures, installs := db.flushFailures, db.installs
 	db.mu.Unlock()
 	_, seq, err := db.submit(newRequest(reqRotate, ""))
 	if err != nil {
@@ -460,7 +474,7 @@ func (db *DB) Flush(ctx context.Context) error {
 	}
 	kick(db.flushKick) // cuts short the wait after an earlier failure
 	return db.wait(ctx, func() (bool, error) {
-		if db.manifest.lastSeq >= uint64(seq) {
+		if db.manifest.lastSeq >= uint64(seq) || db.installs != installs {
 			return true, nil
 		}
 		if db.flushFailures > failures && db.flushErr != nil {
@@ -531,7 +545,6 @@ func (db *DB) Stats() Stats {
 		BloomSkips:         db.bloomSkips.Load(),
 		RecoveredRecords:   db.recoveredRecords,
 		RecoveryDropped:    db.recoveryDropped,
-		LastSequence:       db.visible.Load(),
 	}
 	for _, seg := range db.oldSegments {
 		s.WALBytes += seg.size
@@ -541,6 +554,7 @@ func (db *DB) Stats() Stats {
 		s.TableBytes += int64(t.size)
 	}
 	if st := db.state.Load(); st != nil {
+		s.LastSequence = st.visible.Load()
 		s.MemtableEntries = int(st.mem.keys.Load())
 		s.MemtableBytes = st.mem.bytes.Load()
 		s.ImmutableMemtables = len(st.imm)

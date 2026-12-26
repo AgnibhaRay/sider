@@ -125,6 +125,9 @@ func (db *DB) compact(ctx context.Context, all bool) (did bool, err error) {
 
 	start := time.Now()
 	err = db.mergeTables(ctx, tables[lo:hi], lo == 0)
+	if errors.Is(err, errSuperseded) {
+		return true, nil
+	}
 	stopped := errors.Is(err, ErrClosed) || (ctx.Err() != nil && errors.Is(err, ctx.Err()))
 	db.mu.Lock()
 	if !stopped {
