@@ -134,8 +134,11 @@ func TestSlowReplicaIsGivenUp(t *testing.T) {
 	for range 300 {
 		a.put("k", strings.Repeat("v", 1000))
 	}
-	if n := a.db.Stats().WALBytes; n < 40_000 || n > 100_000 {
-		t.Errorf("%d bytes of log are kept for it", n)
+	// The limit, and the segment that is being written. While tables are being written,
+	// their segments come on top.
+	eventually(t, "no more log is kept than allowed", func() bool { return a.db.Stats().WALBytes <= catchUpFactor*20_000+6000 })
+	if n := a.db.Stats().WALBytes; n < 40_000 {
+		t.Errorf("only %d bytes of log are kept for it", n)
 	}
 	for {
 		kind, payload, err := p.in.next()
