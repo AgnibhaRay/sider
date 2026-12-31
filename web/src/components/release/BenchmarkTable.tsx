@@ -1,5 +1,6 @@
 import React from "react";
 import { benchmarks } from "@/data/benchmarks";
+import { oneConnection } from "@/data/one-connection";
 import styles from "./release.module.css";
 
 const ROWS = [
@@ -69,20 +70,21 @@ export function BenchmarkTable() {
   );
 }
 
-/* The workload with a sync before every reply, where the two differ most. */
-export function MixedChart() {
-  const { sider, redis } = find("mixed", "always");
-  const bars = [
-    { name: "Sider 2.2", value: sider, className: styles.barOwn },
-    { name: "Redis 8.12", value: redis, className: styles.barOther },
-  ];
+interface Bar {
+  name: string;
+  value: number;
+  own?: boolean;
+}
+
+function Bars({ bars }: { bars: Bar[] }) {
+  const most = Math.max(...bars.map((b) => b.value));
   return (
     <dl className={styles.bars}>
       {bars.map((b) => (
-        <div key={b.name}>
+        <div key={b.name} data-own={b.own}>
           <dt>{b.name}</dt>
           <dd>
-            <span className={b.className} style={{ width: `${(b.value / sider) * 100}%` }} aria-hidden="true" />
+            <span className={b.own ? styles.barOwn : styles.barOther} style={{ width: `${(b.value / most) * 100}%` }} aria-hidden="true" />
             <span>{format(b.value)}</span>
           </dd>
         </div>
@@ -91,7 +93,63 @@ export function MixedChart() {
   );
 }
 
+/* The workload with a sync before every reply, where the two differ most. */
+export function MixedChart() {
+  const { sider, redis } = find("mixed", "always");
+  return <Bars bars={[{ name: "Sider 2.2", value: sider, own: true }, { name: "Redis 8.12", value: redis }]} />;
+}
+
 export const mixedRatio = () => {
   const { sider, redis } = find("mixed", "always");
   return (sider / redis).toFixed(1);
 };
+
+const pipelined = oneConnection.results[0];
+
+export function OneConnectionChart() {
+  return (
+    <Bars
+      bars={[
+        { name: "Sider 2.3", value: pipelined.sider, own: true },
+        { name: "Redis 8", value: pipelined.redis },
+        { name: "Sider 2.2", value: pipelined.before },
+      ]}
+    />
+  );
+}
+
+export function OneConnectionTable() {
+  return (
+    <div className={styles.tableScroll} tabIndex={0} role="region" aria-label="Results with one connection">
+      <table className={`${styles.table} ${styles.narrow}`}>
+        <thead>
+          <tr>
+            <td />
+            <th scope="col">Sider 2.2</th>
+            <th scope="col" className={styles.own}>
+              Sider 2.3
+            </th>
+            <th scope="col">Redis 8</th>
+          </tr>
+        </thead>
+        <tbody>
+          {oneConnection.results.map((r) => {
+            const best = Math.max(r.before, r.sider, r.redis);
+            const cell = (value: number) => (value === best ? <strong>{format(value)}</strong> : format(value));
+            return (
+              <tr key={r.id}>
+                <th scope="row">
+                  {r.label}
+                  <span>{r.detail}</span>
+                </th>
+                <td>{cell(r.before)}</td>
+                <td className={styles.own}>{cell(r.sider)}</td>
+                <td>{cell(r.redis)}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
+  );
+}

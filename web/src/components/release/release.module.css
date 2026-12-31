@@ -117,6 +117,9 @@
 }
 
 /* Opening */
+.opening {
+  position: relative;
+}
 .main {
   position: relative; /* above the falling snow */
   z-index: 1;
@@ -124,7 +127,7 @@
 .hero {
   max-width: 880px;
   margin: 0 auto;
-  padding: clamp(56px, 9vw, 112px) 20px clamp(40px, 5vw, 64px);
+  padding: clamp(56px, 9vw, 112px) 20px clamp(76px, 8vw, 116px); /* the year stands below the buttons */
   text-align: center;
 }
 .meta {
@@ -182,7 +185,7 @@
   aspect-ratio: 1600 / 854;
   object-fit: cover;
 }
-.plate button {
+.plate > button {
   position: absolute;
   right: 16px;
   bottom: 16px;
@@ -194,7 +197,7 @@
   background: var(--ivory);
   color: var(--slate);
 }
-.plate button:hover {
+.plate > button:hover {
   background: var(--oat);
 }
 .drawing {
@@ -220,6 +223,7 @@
 }
 .article > p + p,
 .article > p + ul,
+.article > ul + p,
 .article > ol + p {
   margin-top: 1.2em;
 }
@@ -261,6 +265,9 @@
   padding: 0.15em 0.4em;
   border-radius: 5px;
   white-space: nowrap;
+}
+.article .apart {
+  margin-top: 2.4em;
 }
 .list {
   display: grid;
@@ -321,7 +328,7 @@
 .barOther {
   background: #c9c5b7;
 }
-.bars > div:first-child {
+.bars > [data-own] {
   font-weight: 650;
 }
 
@@ -335,6 +342,9 @@
   border-spacing: 0;
   font-size: 16px;
   font-variant-numeric: tabular-nums;
+}
+.table.narrow {
+  min-width: 0;
 }
 .table th,
 .table td {
@@ -417,6 +427,109 @@
   border-radius: 12px;
   background: var(--oat);
   font: 13px/1.6 ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+/* A primary, and the replicas that hang on it */
+.machines {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr;
+  align-items: center;
+  padding: clamp(20px, 4vw, 48px);
+  border-radius: 20px;
+  background: var(--sage);
+}
+.machines ul {
+  position: relative;
+  display: grid;
+  gap: 20px;
+  padding-left: 72px;
+}
+/* The lines from the primary to each replica: solid while it follows */
+.machines ul::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 36px;
+  border-top: 2.5px solid var(--slate);
+}
+.machines li::before {
+  content: "";
+  position: absolute;
+  left: -38px;
+  top: 50%;
+  width: 37px;
+  height: calc(50% + 11px);
+  border: solid var(--slate);
+  border-width: 2.5px 0 0 2.5px;
+  border-radius: 14px 0 0 0;
+}
+.machines li:last-child::before {
+  top: -11px;
+  border-style: dashed;
+  border-width: 0 0 2.5px 2.5px;
+  border-radius: 0 0 0 14px;
+}
+.machine {
+  position: relative;
+  display: grid;
+  grid-template-columns: 118px 1fr;
+  gap: 2px 20px;
+  align-items: center;
+  padding: 18px 20px;
+  border-radius: 14px;
+  background: var(--ivory);
+}
+.machine[data-primary] {
+  grid-template-columns: 1fr;
+  gap: 6px;
+  padding: 26px 24px;
+}
+.machine svg {
+  grid-row: span 2;
+  width: 100%;
+  height: auto;
+}
+.machine[data-primary] svg {
+  grid-row: auto;
+  max-width: 220px;
+  margin-bottom: 12px;
+}
+.machine h4 {
+  align-self: end;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  font-size: 18px;
+  font-weight: 650;
+}
+.machine h4 span {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.machine h4 span:first-of-type {
+  padding: 3px 9px;
+  border-radius: 6px;
+  background: #dfe9e5;
+  color: #1f4a3c;
+  font-weight: 600;
+}
+.machine[data-primary] h4 span:first-of-type {
+  background: var(--clay);
+  color: var(--slate);
+}
+.machine[data-state="offline"] h4 span:first-of-type {
+  background: var(--oat);
+  color: var(--muted);
+}
+.machine p {
+  align-self: start;
+  font-size: 15px;
+  line-height: 1.45;
+  color: #3d3d3a;
 }
 
 /* The order matters here, so the steps are numbered */
@@ -515,15 +628,19 @@
   color: var(--ivory);
 }
 
-@media (max-width: 820px) {
-  .grove {
-    display: none; /* the buttons need the room */
-  }
+@media (max-width: 960px) {
   .header nav {
     display: none;
   }
   .header > .button {
     margin-left: auto;
+  }
+}
+@media (max-width: 820px) {
+  .grove {
+    display: none; /* the buttons need the room */
+  }
+  .header > .button {
     min-height: 40px;
     padding: 0 16px;
   }
@@ -542,6 +659,33 @@
 @media (max-width: 640px) {
   .plate video {
     aspect-ratio: 4 / 3;
+  }
+  .machines {
+    grid-template-columns: 1fr;
+    gap: 20px;
+  }
+  .machines ul {
+    padding-left: 28px;
+  }
+  .machines ul::before {
+    display: none;
+  }
+  .machines li::before {
+    left: -18px;
+    top: -21px;
+    width: 18px;
+    height: calc(50% + 21px);
+    border-width: 0 0 2.5px 2.5px;
+    border-radius: 0 0 0 12px;
+  }
+  .machines li:last-child::before {
+    top: calc(-50% - 20px);
+    height: calc(100% + 20px);
+  }
+  .machine {
+    grid-template-columns: 84px 1fr;
+    gap: 2px 14px;
+    padding: 14px;
   }
   /* Room for Sider and Redis side by side without scrolling */
   .table {

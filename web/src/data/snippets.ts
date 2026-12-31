@@ -121,6 +121,38 @@ $ printf '${token ? `AUTH ${token}\\n` : ""}PUT greeting hello world\\nGET greet
   };
 }
 
+export const DOWNLOAD: Snippet = {
+  id: "download",
+  label: "Download",
+  code: `# For a Mac with Apple silicon. Others: darwin_amd64, linux_amd64, linux_arm64
+$ BUILD=sider_2.3.0_darwin_arm64
+$ curl -LO https://github.com/AgnibhaRay/sider/releases/download/v2.3.0/$BUILD.tar.gz
+$ tar xzf $BUILD.tar.gz
+
+# Clients on 127.0.0.1:4000, HTTP on 127.0.0.1:4001
+$ ./$BUILD/sider`,
+};
+
+export const REPLICAS: Snippet = {
+  id: "replicas",
+  label: "Several machines",
+  code: `# One token for all of them. Copy the file to each machine
+$ openssl rand -hex 32 > token
+
+# On db1, which takes the writes
+$ ./sider --name db1 --port :4000 --auth-token-file token
+
+# On db2, db3 and so on, which keep a copy
+$ ./sider --name db2 --port :4000 --auth-token-file token --replica-of db1:4000
+
+# On any of them: who is there and how far they got
+$ export REDISCLI_AUTH=$(cat token)
+$ redis-cli -p 4000 REPLICATION STATUS
+
+# If db1 is lost, on db2
+$ redis-cli -p 4000 REPLICAOF NO ONE`,
+};
+
 export const BUILD_FROM_SOURCE: Snippet = {
   id: "build",
   label: "Build",

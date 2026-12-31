@@ -5,8 +5,8 @@ import { prefersReducedMotion } from "@/lib/motion";
 import styles from "./release.module.css";
 
 /* A silent 20 second loop. Its source is in art/. Readers who ask for less motion
-   get the first frame and can start it themselves. */
-export function HeroVideo() {
+   get the first frame and can start it themselves. Children lie on top of it. */
+export function HeroVideo({ children }: { children?: React.ReactNode }) {
   const ref = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
   const stopped = useRef(false); // by the reader, so scrolling back must not restart it
@@ -55,6 +55,7 @@ export function HeroVideo() {
           <path d={playing ? "M3.5 2h3v12h-3zM9.5 2h3v12h-3z" : "M4 2l10 6-10 6z"} />
         </svg>
       </button>
+      {children}
     </figure>
   );
 }
