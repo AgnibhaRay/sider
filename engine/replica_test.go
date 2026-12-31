@@ -1034,8 +1034,12 @@ func TestTortureReplica(t *testing.T) {
 				}
 			}
 		}
-		p.primary.disk.SetCrashPoint(0)
-		p.replica.disk.SetCrashPoint(0)
+		for _, s := range []*replicaSide{p.primary, p.replica} {
+			// The power may have failed in the background since the last look.
+			if s.disk.SetCrashPoint(0); s.disk.Crashed() {
+				p.restart(s)
+			}
+		}
 		if p.primary.opts.Sync == SyncInterval {
 			must(t, p.primary.db.Flush(bg))
 		}
