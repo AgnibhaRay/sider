@@ -1,12 +1,12 @@
 "use client";
 
 import React, { useState } from "react";
-import { BUILD_FROM_SOURCE, DOCKER, go, java, node, python, redisCli } from "@/data/snippets";
+import { BUILD_FROM_SOURCE, DOCKER, DOWNLOAD, REPLICAS, go, java, node, python, redisCli } from "@/data/snippets";
 import { CodeBlock } from "../CodeBlock";
 import styles from "./release.module.css";
 
 const LOCAL = { host: "localhost", port: 4000 };
-const SNIPPETS = [BUILD_FROM_SOURCE, DOCKER, redisCli(LOCAL), go(LOCAL), python(LOCAL), node(LOCAL), java(LOCAL)];
+const SNIPPETS = [DOWNLOAD, BUILD_FROM_SOURCE, DOCKER, REPLICAS, redisCli(LOCAL), go(LOCAL), python(LOCAL), node(LOCAL), java(LOCAL)];
 
 export function GetStarted() {
   const [snippet, setSnippet] = useState(SNIPPETS[0]);

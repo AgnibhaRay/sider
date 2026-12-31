@@ -1,7 +1,8 @@
 "use client";
 
 import React, { useState } from "react";
-import { go, java, lineProtocol, node, python, redisCli } from "@/data/snippets";
+import { go, java, lineProtocol, node, python, redisCli, REPLICAS } from "@/data/snippets";
+import { REPO_URL } from "@/lib/site";
 import { CodeBlock } from "../CodeBlock";
 import { LaserBorderCard } from "../LaserBorderCard";
 import { ScrollReveal } from "../ScrollReveal";
@@ -14,6 +15,7 @@ const TABS = [
   { id: "clients", label: "Clients" },
   { id: "line", label: "Line protocol" },
   { id: "http", label: "HTTP gateway" },
+  { id: "machines", label: "Several machines" },
   { id: "engine", label: "Storage engine" },
 ] as const;
 
@@ -24,6 +26,7 @@ const RESP_COMMANDS = [
   { group: "Counters", list: "INCR DECR INCRBY DECRBY" },
   { group: "Iteration", list: "SCAN KEYS DBSIZE CLEAR" },
   { group: "Pub/sub", list: "PUBLISH SUBSCRIBE UNSUBSCRIBE" },
+  { group: "Replication", list: "REPLICAOF SLAVEOF ROLE WAIT, REPLICATION STATUS, REPLICATION FORGET" },
   { group: "Server", list: "AUTH HELLO PING ECHO SELECT CLIENT COMMAND INFO COMPACT BACKUP QUIT" },
 ];
 
@@ -39,6 +42,7 @@ const LINE_COMMANDS = [
   { syntax: "CLEAR <prefix>", reply: "CLEARED <n>", note: "Deletes every key that starts with the prefix." },
   { syntax: "SUBSCRIBE <channel>", reply: "SUBSCRIBED <channel>", note: "Then MESSAGE <channel> <text> for each message." },
   { syntax: "PUBLISH <channel> <text>", reply: "PUBLISHED <n>", note: "n is the number of subscribers reached." },
+  { syntax: "REPLICAOF <host> <port>", reply: "OK", note: "Follows that server and replaces the data here. REPLICAOF NO ONE promotes this one." },
   { syntax: "INFO", reply: "several lines", note: "Version, uptime and counters." },
   { syntax: "COMPACT", reply: "OK Compact Started", note: "Merges tables in the background." },
 ];
@@ -82,10 +86,44 @@ const HTTP = [
   },
   {
     method: "GET",
+    path: "/api/replication",
+    note: "The role of this server, and every other one in its group: address, state, when it was last seen and how many writes it is behind.",
+    code: `$ curl -H "Authorization: Bearer YOUR_TOKEN" \\
+    http://localhost:4001/api/replication`,
+  },
+  {
+    method: "GET",
     path: "/api/events",
     note: "Commands as they run, as server-sent events: time, client, command, key, status and duration.",
     code: `$ curl -N -H "Authorization: Bearer YOUR_TOKEN" \\
     http://localhost:4001/api/events`,
+  },
+];
+
+const MACHINES = [
+  {
+    title: "What a replica has",
+    body: "All of the data. It gets a copy first and then each write, whole and in order, once that is on the disk of the primary. It serves reads and refuses writes with READONLY.",
+  },
+  {
+    title: "What can be lost",
+    body: "The primary answers before a replica has the write. If it is lost, so are usually its last few milliseconds. WAIT 1 1000 after a write waits up to a second for one replica and returns how many have it.",
+  },
+  {
+    title: "The record",
+    body: "The primary keeps a list of every replica that ever connected, across restarts, and passes it on to all of them. A machine that is gone for good stays in it until REPLICATION FORGET.",
+  },
+  {
+    title: "Being away",
+    body: "A replica that comes back continues where it was, if the primary still has the log since then, 256 MiB by default. Otherwise it gets a new copy.",
+  },
+  {
+    title: "Taking over",
+    body: "A person decides. Make sure that the primary is gone, promote the replica with the highest sequence, then point the other replicas and the clients to it.",
+  },
+  {
+    title: "The connection",
+    body: "It carries the token and all data. Use a private network, or TLS with --tls-cert and --tls-key on the primary and --primary-tls on the replicas.",
   },
 ];
 
@@ -100,7 +138,7 @@ const ENGINE = [
   },
   {
     title: "Sorted tables",
-    body: "Immutable files made of 16 KiB blocks, each with its own checksum. The block index and a Bloom filter with 10 bits per key stay in memory, so a lookup reads at most one block per table that may hold the key.",
+    body: "Immutable files made of 16 KiB blocks, each with its own checksum. The block index and a Bloom filter with 10 bits per key stay in memory, so a lookup reads at most one block per table that may hold the key. Blocks that are read often stay in memory, 32 MiB by default.",
   },
   {
     title: "Compaction",
@@ -121,6 +159,19 @@ function TabIntro({ as: Heading, title, children }: { as: "h2" | "h3"; title: st
     <div className="pb-5 mb-6 border-b border-[#414042]">
       <Heading className="text-[22px] font-semibold text-white tracking-tight">{title}</Heading>
       <p className="text-[14px] text-[#d1d3d4] leading-relaxed mt-2">{children}</p>
+    </div>
+  );
+}
+
+function Parts({ as: Heading, parts }: { as: "h3" | "h4"; parts: { title: string; body: string }[] }) {
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+      {parts.map((part) => (
+        <div key={part.title} className="p-5 rounded-[18px] bg-[#0e0e0e] border border-[#414042]">
+          <Heading className="text-[15px] font-semibold text-white mb-2">{part.title}</Heading>
+          <p className="text-[13px] text-[#a7a9ac] leading-relaxed">{part.body}</p>
+        </div>
+      ))}
     </div>
   );
 }
@@ -249,19 +300,26 @@ export function DocsSection({ asPage = false }: { asPage?: boolean }) {
               </>
             )}
 
+            {tab === "machines" && (
+              <>
+                <TabIntro as={Heading} title="Several machines">
+                  One server, the primary, takes all writes. Any number of replicas follow it and keep a complete copy.
+                  Sider Cloud databases have no replicas.{" "}
+                  <a href={`${REPO_URL}/blob/main/docs/REPLICATION.md`} className="text-[#8c9cff] underline underline-offset-4">
+                    All the details
+                  </a>
+                </TabIntro>
+                <CodeBlock code={REPLICAS.code} className="rounded-[16px] bg-[#0e0e0e] border border-[#414042] mb-6" />
+                <Parts as={Subheading} parts={MACHINES} />
+              </>
+            )}
+
             {tab === "engine" && (
               <>
                 <TabIntro as={Heading} title="Storage engine">
                   A log-structured merge tree in Go, with no dependencies outside the standard library.
                 </TabIntro>
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
-                  {ENGINE.map((part) => (
-                    <div key={part.title} className="p-5 rounded-[18px] bg-[#0e0e0e] border border-[#414042]">
-                      <Subheading className="text-[15px] font-semibold text-white mb-2">{part.title}</Subheading>
-                      <p className="text-[13px] text-[#a7a9ac] leading-relaxed">{part.body}</p>
-                    </div>
-                  ))}
-                </div>
+                <Parts as={Subheading} parts={ENGINE} />
               </>
             )}
           </div>

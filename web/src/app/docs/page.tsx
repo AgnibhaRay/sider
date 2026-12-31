@@ -10,7 +10,7 @@ import { pageMetadata } from "@/lib/site";
 export const metadata = pageMetadata("cloud", {
   title: "Documentation | Sider",
   description:
-    "Connect to Sider with redis-cli, Go, Python, Node or Java. Commands, line protocol, HTTP gateway and how the storage engine works.",
+    "Connect to Sider with redis-cli, Go, Python, Node or Java. Commands, line protocol, HTTP gateway, running on several machines and how the storage engine works.",
   path: "/docs",
 });
 

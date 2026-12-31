@@ -3,9 +3,9 @@ import { ReleasePage } from "@/components/release/ReleasePage";
 import { pageMetadata } from "@/lib/site";
 
 export const metadata = pageMetadata("db", {
-  title: "Introducing Sider 2.2 | SiderDB, a durable key-value store in Go",
+  title: "Introducing Sider 2.3 | SiderDB, a durable key-value store in Go",
   description:
-    "A key-value store that syncs every write to disk before it says OK. One Go binary, no dependencies, and it works with Redis clients.",
+    "A key-value store that syncs every write to disk before it says OK. It runs on several machines, is one Go binary without dependencies, and works with Redis clients.",
   path: "/",
 });
 

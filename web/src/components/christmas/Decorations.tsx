@@ -2,7 +2,7 @@
 
 import React, { useCallback, useState } from "react";
 import { drift, PAPER, random } from "./paper";
-import { useChristmas, useSnowing } from "./season";
+import { useChristmas, useNewYear, useSnowing } from "./season";
 import styles from "./christmas.module.css";
 
 /* The width of the element that gets the ref, or 0 before it is known. */
@@ -69,9 +69,18 @@ export function Lights() {
   );
 }
 
-/* A hat for the logo it is put next to. */
+/* A hat for the logo it is put next to: Santa's, or one for the party at New Year. */
 export function Hat() {
-  if (!useChristmas()) return null;
+  const [christmas, party] = [useChristmas(), useNewYear() > 0];
+  if (!christmas) return null;
+  if (party)
+    return (
+      <svg className={styles.hat} viewBox="-74 -124 196 146" aria-hidden="true" stroke={PAPER.slate} strokeWidth="8" strokeLinejoin="round" strokeLinecap="round">
+        <path d="M4 -96L-54 8Q2 30 62 8Z" fill={PAPER.moss} />
+        <path d="M-15 -62Q4 -54 23 -62L34 -43Q4 -30 -26 -43ZM-38 -21Q4 -4 46 -21L55 -5Q4 14 -47 -5Z" fill={PAPER.sand} strokeWidth="5" />
+        <path d="M4 -96L-22 -108M4 -96L-8 -120M4 -96L18 -120M4 -96L31 -106M4 -96L30 -90M4 -96L-22 -88" stroke={PAPER.clay} strokeWidth="11" />
+      </svg>
+    );
   return (
     <svg className={styles.hat} viewBox="-74 -124 196 146" aria-hidden="true" stroke={PAPER.slate} strokeWidth="8" strokeLinejoin="round">
       <path d="M-46 -8C-46 -62 -20 -108 28 -114C68 -118 94 -90 98 -56C84 -72 66 -72 52 -58C50 -40 48 -22 46 -8Z" fill={PAPER.clay} />
@@ -128,9 +137,10 @@ export function Wood({ clear = 0, seed = 7 }: { clear?: number; seed?: number })
 /* Anything that moves for longer than a few seconds needs a way to stop it. */
 export function SnowSwitch() {
   const christmas = useChristmas();
+  const party = useNewYear() > 0;
   const [snowing, setSnowing] = useSnowing();
   if (!christmas) return null;
-  const label = snowing ? "Stop the snow" : "Let it snow";
+  const label = snowing ? `Stop the snow${party ? " and fireworks" : ""}` : "Let it snow";
   return (
     <button type="button" className={styles.switch} onClick={() => setSnowing(!snowing)} aria-label={label} title={label}>
       <svg width="20" height="20" viewBox="-12 -12 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">

@@ -2,7 +2,7 @@
 
 import React, { useEffect, useRef } from "react";
 import { PAPER, random } from "./paper";
-import { useChristmas, useSnowing } from "./season";
+import { useChristmas, useNewYear, useSnowing } from "./season";
 import styles from "./christmas.module.css";
 
 interface Flake {
@@ -20,9 +20,11 @@ interface Flake {
 
 const SPRITE = 96;
 
-/* One round flake and three cut ones, each with the shadow that makes it paper. */
-function cutFlakes(color: string): HTMLCanvasElement[] {
-  const sprite = (draw: (g: CanvasRenderingContext2D) => void) => {
+const CONFETTI = [PAPER.clay, PAPER.sand, PAPER.moss];
+
+/* One round flake, three cut ones and strips of confetti, each with the shadow that makes it paper. */
+function cutFlakes(snow: string): HTMLCanvasElement[] {
+  const sprite = (draw: (g: CanvasRenderingContext2D) => void, color = snow) => {
     const canvas = Object.assign(document.createElement("canvas"), { width: SPRITE, height: SPRITE });
     const g = canvas.getContext("2d")!;
     g.translate(SPRITE / 2, SPRITE / 2);
@@ -50,10 +52,11 @@ function cutFlakes(color: string): HTMLCanvasElement[] {
     g.arc(0, 0, 30, 0, 7);
     g.fill();
   });
-  return [round, star([[19, 9]]), star([[12, 7], [23, 8]]), star([[10, 12]])];
+  const strips = CONFETTI.map((color) => sprite((g) => g.fillRect(-13, -30, 26, 60), color));
+  return [round, star([[19, 9]]), star([[12, 7], [23, 8]]), star([[10, 12]]), ...strips];
 }
 
-function fall(canvas: HTMLCanvasElement, color: string): () => void {
+function fall(canvas: HTMLCanvasElement, color: string, confetti: boolean): () => void {
   const g = canvas.getContext("2d");
   if (!g) return () => {};
   const kinds = cutFlakes(color);
@@ -65,8 +68,10 @@ function fall(canvas: HTMLCanvasElement, color: string): () => void {
   const flake = (i: number): Flake => {
     const near = rnd();
     const cut = i % 4 === 0;
-    const size = cut ? 13 + near * 17 : 4 + near * 6;
-    return { x: rnd() * width, y: rnd() * height, near, size, kind: cut ? 1 + ((i / 4) % 3) : 0, phase: rnd() * 6.28, turn: rnd() - 0.5, vx: 0, vy: 0 };
+    const strip = confetti && i % 4 === 2;
+    const size = cut ? 13 + near * 17 : strip ? 10 + near * 9 : 4 + near * 6;
+    const kind = cut ? 1 + ((i / 4) % 3) : strip ? 4 + (((i - 2) / 4) % CONFETTI.length) : 0;
+    return { x: rnd() * width, y: rnd() * height, near, size, kind, phase: rnd() * 6.28, turn: rnd() - 0.5, vx: 0, vy: 0 };
   };
 
   const resize = new ResizeObserver(() => {
@@ -103,9 +108,12 @@ function fall(canvas: HTMLCanvasElement, color: string): () => void {
       f.y = wrap(f.y, height);
       const [k, angle] = [(f.size / 60) * scale, f.phase + f.turn * t];
       const [cos, sin] = [k * Math.cos(angle), k * Math.sin(angle)];
+      const strip = f.kind > 3;
+      const tumble = strip ? Math.cos(t * (1.5 + f.near) + f.phase) : 1;
       /* Fainter behind the column of text, half of which is 340 wide */
-      g.globalAlpha = 0.5 + 0.5 * Math.max(0, Math.min(1, (Math.abs(f.x - width / 2) - 340) / 80));
-      g.setTransform(cos, sin, -sin, cos, f.x * scale, f.y * scale);
+      const faint = strip ? 0.3 : 0.5;
+      g.globalAlpha = faint + (1 - faint) * Math.max(0, Math.min(1, (Math.abs(f.x - width / 2) - 340) / 80));
+      g.setTransform(cos * tumble, sin * tumble, -sin, cos, f.x * scale, f.y * scale);
       g.drawImage(kinds[f.kind], -SPRITE / 2, -SPRITE / 2);
     }
     pointer.vx *= 0.8;
@@ -139,14 +147,16 @@ function fall(canvas: HTMLCanvasElement, color: string): () => void {
 }
 
 /* Falling snow behind the page, or behind the content of its parent, which is dark.
+   At New Year there is confetti in it.
    White flakes would be lost on ivory, so those behind the page have a tint of frost. */
 export function Snow({ inside = false }: { inside?: boolean }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const christmas = useChristmas();
   const [snowing] = useSnowing();
+  const confetti = useNewYear() > 0;
   const on = christmas && snowing;
   useEffect(() => {
-    if (on && ref.current) return fall(ref.current, inside ? PAPER.snow : PAPER.frost);
-  }, [on, inside]);
+    if (on && ref.current) return fall(ref.current, inside ? PAPER.snow : PAPER.frost, confetti);
+  }, [on, inside, confetti]);
   return on ? <canvas ref={ref} className={inside ? styles.snowInside : styles.snow} aria-hidden="true" /> : null;
 }

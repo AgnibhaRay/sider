@@ -34,3 +34,10 @@ test("the release page shows every published result, also the ones Sider loses",
   const shown = modes.flatMap((mode) => rows.map((row) => `${row}-${mode}`));
   assert.deepEqual(shown.sort(), ids(read("data/benchmarks.ts")).sort());
 });
+
+test("headline, title and share image announce the same version", () => {
+  const files = ["components/release/ReleasePage.tsx", "app/page.tsx", "app/opengraph-image.tsx"];
+  const versions = files.map((path) => read(path).match(/Introducing Sider ([\d.]+)/)?.[1]);
+  assert.deepEqual(new Set(versions).size, 1, versions.join(", "));
+  assert.match(read("app/opengraph-image.tsx"), new RegExp(`headline: \\["Introducing", "Sider ${versions[0]}"\\]`));
+});
